@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+import source_context
 
 EFFORTS = {'qwen': ['off','low','high','xhigh'], 'mistral': ['low','high','max'],
            'glimmer': ['low','medium','high','xhigh']}
@@ -67,8 +68,13 @@ def system_prompt(model, mode):
     return '\n'.join(instructions)
 
 
+def _source_label(source, position=None):
+    # 평가용 임시 자료에는 자료함 ID가 없다.
+    return f"{source.get('id', position)} · {source['title']}"
+
+
 def user_text(question, sources, extra=''):
-    evidence = [f"[자료 {i+1} — {s['title']}]\n{s['body']}" for i,s in enumerate(sources)]
+    evidence = [f"[자료 {_source_label(s, i)}]\n{s['body']}" for i,s in enumerate(sources, 1)]
     if extra:
         evidence.append(extra)
     if not evidence:
@@ -87,23 +93,36 @@ def history_messages(history, sources, vault):
                         dict(role='assistant',content='[이전 대화 요약]\n'+note)]
             history = history[index:]
             break
-    seen = {s['id'] for s in sources}
-    previous = []
-    for turn in reversed(history):
-        restored = []
+    seen = {}
+    for turn in history:
+        restored, repeated = [], []
         for ref in turn['sources']:
-            if ref['id'] not in seen:
-                seen.add(ref['id'])
+            pk = ref['id']
+            if pk not in seen:
                 try:
-                    restored.append(vault.material(ref['id']))
+                    material = vault.material(pk)
+                    seen[pk] = _source_label(material)
+                    restored.append(material)
                 except ValueError:  # Explicit deletion removes the original text from future prompts.
-                    pass
-        previous.append((turn, restored))
-    for turn, restored in reversed(previous):
+                    seen[pk] = None
+            elif seen[pk] is not None:
+                repeated.append(seen[pk])
+        reuse = '[앞에서 제공한 자료 재사용] ' + ', '.join(repeated) if repeated else ''
         caption = '[이전 이미지는 재전송되지 않음]\n' if turn.get('details',{}).get('image') else ''
-        messages.extend([dict(role='user', content=user_text(caption+turn['question'], restored)),
+        messages.extend([dict(role='user', content=user_text(caption+turn['question'], restored, reuse)),
                          dict(role='assistant', content=turn['answer'])])
     return messages
+
+
+def fresh_sources(history, sources, compacted=False):
+    """Materials are immutable. Preserve the first placement in the active history only."""
+    if compacted:
+        return sources, []
+    start = next((i for i in reversed(range(len(history)))
+                  if history[i].get('details', {}).get('summary')), 0)
+    previous = {ref['id'] for turn in history[start:] for ref in turn['sources']}
+    return ([s for s in sources if s['id'] not in previous],
+            [s['id'] for s in sources if s['id'] in previous])
 
 
 def budget(messages):
@@ -163,6 +182,7 @@ def project_context(projects, project, question, mode, messages, generate_plan, 
         evidence.append(f'[프로젝트 검색 · {term}]\n{matches}')
         emit({'step':'코드 검색 · '+term})
         candidates.extend(line.split(':',1)[0] for line in matches.splitlines()[:5])
+    candidates.extend(source_context.related_tests(paths, candidates))
     candidates.extend(['README.md','pyproject.toml','package.json'])
     candidates.extend(p for p in files if Path(p).suffix in ('.py','.ts','.js','.rs','.go','.cpp','.java'))
     used, remaining = {}, 100000
@@ -182,7 +202,9 @@ def project_context(projects, project, question, mode, messages, generate_plan, 
         # Reserve space for every explicitly attached file.
         take = min(remaining, 32000, max(1, remaining//max(1,len(selected)-len(used))))
         used[path] = body
-        excerpt = body[:take]
+        excerpt = source_context.excerpt(body, question, take, plan.get('search') or terms)
+        if mode == 'agent' and (symbols := source_context.symbols(path, body)):
+            evidence.append('[정의와 호출 · '+path+']\n'+'\n'.join(symbols)[:1500])
         remaining -= len(excerpt)
         note = ' · 일부' if len(body) > take else ''
         evidence.append(f'[프로젝트 원문 · {path}{note}]\n{excerpt}')
@@ -204,6 +226,10 @@ def preview_reply(projects, project, reply, read_files, steps):
         if not isinstance(changes,list) or any(not isinstance(c,dict) or not isinstance(c.get('path'),str)
                                                 for c in changes):
             raise ValueError('수정 목록을 확인하세요.')
+        if not changes:
+            reply['text'] = BLOCK.sub('', answer).strip() or '변경할 파일이 없습니다.'
+            steps.append('수정안 검증 완료 · 변경 없음')
+            return None
         for change in changes:
             if change.get('before') and change['path'] not in read_files:
                 raise ValueError('원문을 읽지 않은 파일입니다. 경로를 지정해 다시 요청하세요.')

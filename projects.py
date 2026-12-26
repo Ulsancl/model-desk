@@ -156,7 +156,7 @@ def _text(data):
     return text
 
 
-def _walk(root, protected):
+def _walk(root, protected, *, complete=False):
     pending, seen = [root], 0
     while pending and seen < 12000:
         current = pending.pop()
@@ -168,11 +168,16 @@ def _walk(root, protected):
                 for entry in entries:
                     seen += 1
                     if seen > 12000:
+                        if complete:
+                            raise ValueError("프로젝트 항목이 12,000개를 초과해 대조할 수 없습니다.")
                         return
                     if _private(entry.name) or entry.name.casefold() in _SKIP:
                         continue
                     try:
-                        st = entry.stat(follow_symlinks=False)
+                        # Windows DirEntry caches zero for st_nlink, even for ordinary files.
+                        # Query the path without following links before filtering hard links.
+                        st = (os.lstat(entry.path) if os.name == "nt"
+                              else entry.stat(follow_symlinks=False))
                         if _link(st):
                             continue
                         path = Path(entry.path)
@@ -185,7 +190,11 @@ def _walk(root, protected):
                     except (OSError, ValueError):
                         continue
         except OSError:
+            if complete:
+                raise ValueError("읽을 수 없는 폴더가 있어 비교를 중단했습니다.") from None
             continue
+    if complete and pending:
+        raise ValueError("프로젝트 항목이 너무 많아 전체를 대조할 수 없습니다.")
 
 
 def _hash(blob):
@@ -516,6 +525,90 @@ class Projects:
             if undo:
                 _remove_empty(root, created)
         return dict(id=proposal, files=json.loads(row["files"]), status=final)
+
+    def _source_snapshot(self, root):
+        sources, total, excluded = {}, 0, 0
+        for rel in _walk(root, self.protected, complete=True):
+            try:
+                self._allow(root / rel)
+                data = _content(root, rel)
+                if data is None:
+                    raise ValueError("파일 변경")
+            except (ValueError, OSError):
+                excluded += 1
+                continue
+            total += len(data)
+            if len(sources) >= 1500 or total > 24 * _MAX_FILE:
+                raise ValueError("비교할 프로젝트를 1,500개 파일, 총 24 MiB 이하로 줄여 주세요.")
+            sources[rel] = data
+        return sources, excluded
+
+    def compare_tests(self, folder, proposal, kind, *, approved=False):
+        """Run the same approved action on two filtered copies. This is not a sandbox."""
+        import project_checks
+        if approved is not True:
+            raise ValueError("기준본과 수정안의 검사 실행을 먼저 승인하세요.")
+        if kind not in ("syntax", "unittest", "pytest", "node"):
+            raise ValueError("지원하지 않는 검사입니다.")
+        root = self._root(folder)
+        with closing(self._db()) as db:
+            db.execute("BEGIN")
+            row = self._lookup(db, root, proposal)
+            if row["status"] not in ("pending", "applied"):
+                raise ValueError("검토 대기 중이거나 적용된 수정안이 필요합니다.")
+            edits = db.execute("SELECT * FROM backups WHERE proposal=? ORDER BY rowid", (proposal,)).fetchall()
+            if not edits or [e["path"] for e in edits] != json.loads(row["files"]):
+                raise ValueError("백업 목록이 일치하지 않습니다.")
+            for e in edits:
+                self._allow(root / _relative(e["path"]))
+                if any(_hash(e[k]) != e[k + "_hash"] for k in ("original", "edited")):
+                    raise ValueError("백업 무결성 검사에 실패했습니다.")
+            if "".join(_diff(e["path"], e["original"], e["edited"]) for e in edits) != row["diff"]:
+                raise ValueError("검토한 변경 내용이 백업과 일치하지 않습니다.")
+        snapshot, skipped = self._source_snapshot(root)
+        baseline, candidate = snapshot.copy(), snapshot.copy()
+        for edit in edits:
+            rel = edit["path"]
+            current = edit["original"] if row["status"] == "pending" else edit["edited"]
+            _check(root, rel, _hash(current))
+            if snapshot.get(rel) != current:
+                raise ValueError("수정 대상이 바뀌었거나 복사할 수 없습니다.")
+            if edit["original"] is None:
+                baseline.pop(rel, None)
+            else:
+                baseline[rel] = edit["original"]
+            candidate[rel] = edit["edited"]
+
+        def fingerprints(data):
+            return {key: _hash(value) for key, value in data.items()}
+
+        def run_copy(data):
+            with tempfile.TemporaryDirectory(prefix="desk-review-") as tmp:
+                copy = Path(tmp).resolve()
+                if copy.is_relative_to(root):
+                    raise ValueError("임시 폴더가 원래 프로젝트 안에 있어 검사를 보류합니다.")
+                for rel, blob in data.items():
+                    path = _target(copy, rel)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("xb") as stream:
+                        stream.write(blob)
+                result = self.test(copy, kind)
+                observed, ignored = self._source_snapshot(copy)
+                # An existing file that is now secret or excluded is not a deletion.
+                old = fingerprints(data)
+                for name in set(old) - set(observed):
+                    try:
+                        if _target(copy, name).exists():
+                            old.pop(name)
+                    except (OSError, ValueError):
+                        old.pop(name)
+                return result, project_checks.file_changes(old, fingerprints(observed)), ignored
+
+        first, left, omit1 = run_copy(baseline)
+        second, right, omit2 = run_copy(candidate)
+        return project_checks.report(kind, first, second,
+                                     project_checks.file_changes(fingerprints(baseline), fingerprints(candidate)),
+                                     dict(baseline=left, candidate=right), skipped + omit1 + omit2)
 
     def test(self, folder, kind):
         """Run one of four fixed actions after explicit approval in the desk."""

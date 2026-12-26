@@ -92,7 +92,10 @@ if __name__=='__main__':
             try:
                 test_ui(page,'http://127.0.0.1:'+str(server.server_port)+'/')
                 assert [i[0] for i in case.calls]==['qwen','mistral','glimmer']
-                assert all('항구는 울산에' in i[1][-1]['content'] for i in case.calls)
+                for _, messages, *_ in case.calls:
+                    assert '항구는 울산에' in messages[1]['content']
+                    assert sum(row['content'].count('항구는 울산에') for row in messages) == 1
+                assert all('[앞에서 제공한 자료 재사용]' in call[1][-1]['content'] for call in case.calls[1:])
                 print('Desktop UI, 3 engine switches, shared sources, storage and responsive layout passed.')
             except Exception:
                 print(page.locator('body').inner_text()[:850])

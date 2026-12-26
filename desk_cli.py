@@ -1,4 +1,4 @@
-"""Interactive Model Desk client. Only the running center touches models and files."""
+"""Interactive Model Desk client with optional offline Piper playback on Windows."""
 from __future__ import annotations
 
 import argparse
@@ -7,15 +7,29 @@ import os
 from pathlib import Path
 import http.client
 import json
+import queue
 import re
 import sys
+import threading
 import time
+
+# Terminal.cmd의 격리 모드(-I)에서도 설치 폴더의 음성 처리 모듈을 찾는다.
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from multimodal import checked_wav
 
 MODELS = {"qwen": "Qwen4", "mistral": "Mistral 5 Nano", "glimmer": "Glimmer 1.5"}
 MODES = ("chat", "deep", "code", "research", "docs", "agent")
 TESTS = ("syntax", "unittest", "pytest", "node")
 HELP = """질문을 입력하면 웹과 같은 대화 기록에 저장됩니다. 생성 중 Ctrl+C로 중지합니다.
   /model [qwen|mistral|glimmer]       상태 보기 또는 모델 선택 및 시작
+  /once 질문 · /capabilities          기록 없는 임시 질문 또는 모델 상태 확인
+  /queue · /queue next               평가 대기열 보기 또는 다음 평가 승인
+  /route 질문 · /compare 질문         추천 또는 세 모델의 독립 답변과 교차 검토
+  /adapter [stock|r16|v2-r32|v3-main|v3-focus]  Qwen 등록 확인과 선택
+  /lookup 질문 · /table 질문          첨부 원문 검색 또는 표 계산 미리보기
+  /note 내용                        관련 질문에만 쓸 공통 기억
   /mode chat|deep|code|research|docs|agent
   /effort [강도]                     모델별 추론 강도 보기 또는 선택
   /limit 0|128~131072|auto           출력 상한 설정 (0은 엔진 기본, auto는 웹 설정)
@@ -27,13 +41,14 @@ HELP = """질문을 입력하면 웹과 같은 대화 기록에 저장됩니다.
   /recall on|off|mem0                기억 사용, 중단, Mem0로 관련 기억 선택
   /web 검색어 · /web off             다음 질문에만 검색, 취소
   /web --searxng|--wiki|--duckduckgo 검색어
-  /image PNG또는JPEG경로 · /image off 다음 한 번만 이미지 첨부, 해제
+  /image 파일 · /image +파일 · /image off   한 번만 첨부, 추가(합계 4장), 해제
   @경로 또는 @"공백 포함 경로"        연결한 프로젝트 파일을 질문에 첨부
   /files [검색어] · /context          파일 목록, 문맥 사용량과 질문 번호
   /branch 질문번호 수정한질문          원본 대화를 보존하고 해당 질문부터 분기
   /compact                           다음 질문에서 이전 문맥 요약
   /docling 문서경로 · /whisper 음성경로   문서·음성 변환 후 자료 첨부 선택
   /piper 읽을문장 · /mem0 검색어       한국어 음성 듣기, 공통 기억 검색
+  /speak on|off                     다음 답변 한 번만 문장별 낭독 또는 취소 (Windows, 오프라인 Piper)
   /crawl4ai URL · /playwright URL    공개 웹페이지 본문 또는 접근성 정보 읽기
   /searxng 검색어                     로컬 SearXNG로 즉시 검색
   /qmd [off]    /serena [off]        다음 한 번만 색인 또는 프로젝트 심볼 조회
@@ -58,6 +73,80 @@ def approve(action):
         raise ValueError("이 작업은 터미널에 직접 입력한 승인만 허용합니다.")
     say(action)
     return input("진행하려면 승인 또는 yes 입력 > ").strip().lower() in ("승인", "yes")
+
+
+def decode_wav(uri):
+    if not isinstance(uri, str) or not uri.startswith("data:audio/wav;base64,"):
+        raise ValueError("WAV 음성 형식을 확인하세요.")
+    return checked_wav(base64.b64decode(uri.partition(",")[2], validate=True))
+
+
+class ReplySpeech:
+    """대화 조회를 막지 않고 승인된 답변의 본문만 순서대로 낭독한다."""
+    def __init__(self, model):
+        self.model = model
+        self.pending = queue.SimpleQueue()
+        self.cancelled = threading.Event()
+        self.playing = threading.Event()
+        self.done = threading.Event()
+        self.remaining = 1_048_576
+        self.error = ""
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            import winsound
+            from integrations import Integrations
+            cache = Path(os.getenv("LOCALAPPDATA", Path.home()/".local/share")) / "ModelDesk/tools/local"
+            tts = Integrations(cache, piper_offline=True)
+            deltas = iter(self.pending.get, None)
+            for packet in tts.speak_sentences(deltas, {"piper": self.model}, self.cancelled):
+                audio = decode_wav(packet["audio"])
+                self.playing.set()
+                try:
+                    if not self.cancelled.is_set():
+                        winsound.PlaySound(audio, winsound.SND_MEMORY)
+                finally:
+                    self.playing.clear()
+        except (ImportError, KeyError, ValueError, RuntimeError, OSError):
+            self.error = "낭독을 중단했습니다. 로컬 Piper 모델과 실행 환경, 오디오 장치를 확인하세요."
+        finally:
+            self.done.set()
+
+    def feed(self, text):
+        if self.cancelled.is_set() or self.done.is_set():
+            return
+        self.remaining -= len(text)
+        if self.remaining < 0:
+            self.cancel()
+            say("\n답변이 너무 길어 낭독을 중지했습니다.")
+        else:
+            self.pending.put(clean(text))
+
+    def cancel(self):
+        if self.cancelled.is_set() or self.done.is_set():
+            return
+        self.cancelled.set()
+        self.pending.put(None)
+        if self.playing.is_set():
+            import winsound
+            try:
+                winsound.PlaySound(None, 0)
+            except RuntimeError:
+                say("\n재생 중인 문장을 즉시 중지하지 못했습니다.")
+
+    def finish(self):
+        if self.cancelled.is_set():
+            return
+        self.pending.put(None)
+        try:
+            while not self.done.wait(.1):
+                pass  # Windows에서도 Ctrl+C를 처리하도록 주기적으로 대기한다.
+            if self.error:
+                say(self.error)
+        except KeyboardInterrupt:
+            self.cancel()
+            say("\n낭독을 중지했습니다.")
 
 
 def reader(desk):
@@ -162,6 +251,8 @@ class Terminal:
         return self.state["profiles"][self.model]
 
     def new(self):
+        self.qwen_profile = None
+        self.voice = None
         self.thread = 0
         self.compact = False
         self.image = ""
@@ -195,14 +286,27 @@ class Terminal:
             say("웹 검색 · "+self.state["search"]["detail"])
         if self.image:
             say("다음 질문에 이미지 한 장 첨부")
+        if self.voice is not None:
+            say("다음 답변 한 번만 문장별 낭독")
         if self.web:
             say("다음 외부 검색어 · " + self.web)
         if self.qmd or self.serena:
             say("다음 질문에서 한 번 사용 · " + " + ".join(
                 k for k, enabled in (("QMD", self.qmd), ("Serena", self.serena)) if enabled))
 
-    def run(self, op, **payload):
-        token = self.api(op, **payload)["id"]
+    def run(self, op, _job_id=None, **payload):
+        voice = None
+        if op == "chat":
+            voice, self.voice = self.voice, None
+        token = _job_id or self.api(op, **payload)["id"]
+        speech = ReplySpeech(voice) if voice is not None else None
+        try:
+            return self._wait(op, token, speech)
+        finally:
+            if speech:
+                speech.cancel()
+
+    def _wait(self, op, token, speech):
         cursor = steps = 0
         interrupted = False
         while True:
@@ -210,6 +314,8 @@ class Terminal:
                 job = self.api("job", id=token, cursor=cursor)
                 if job.get("id") != token:
                     raise RuntimeError("다른 작업이 시작됐습니다. /threads에서 기록을 확인하세요.")
+                if speech and job.get("cancelling"):
+                    speech.cancel()
                 cursor = job["cursor"]
                 for step in job.get("steps", [])[steps:]:
                     say("· " + step)
@@ -226,10 +332,17 @@ class Terminal:
                         raise RuntimeError("생성을 중지했습니다.")
                     if result.get("warning"):
                         say("주의 · " + result["warning"])
+                    if speech:
+                        speech.feed(job.get("delta") or "")
+                        speech.finish()
                     return result
+                if speech and job.get("delta"):
+                    speech.feed(job["delta"])
                 time.sleep(.12 if op == "chat" else .5)
             except KeyboardInterrupt:
-                if op != "chat" or interrupted:
+                if speech:
+                    speech.cancel()
+                if op not in ('chat','evaluate','compare','temporary') or interrupted:
                     raise RuntimeError("대기만 종료했습니다. 웹에서 진행 상태를 확인하세요.")
                 interrupted = True
                 self.api("cancel", id=token)
@@ -300,6 +413,8 @@ class Terminal:
             raise ValueError(f"먼저 /model {self.model} 명령으로 모델을 시작하세요.")
         request = dict(model=self.model, question=question, thread=self.thread, ids=self.ids,
                        project=self.project, mode=self.mode, effort=self.effort, options=options)
+        if self.model == "qwen" and self.qwen_profile is not None:
+            request["qwen_profile"] = self.qwen_profile
         if self.image:
             request["image"] = self.image
         if self.compact:
@@ -416,7 +531,7 @@ class Terminal:
         result = self.run("tool", action=name, **{key:arg})
         say(result["text"])
         if name=="piper":
-            audio = base64.b64decode(result["audio"].split(",",1)[1],validate=True)
+            audio = decode_wav(result["audio"])
             if os.name=="nt":
                 import winsound
                 winsound.PlaySound(audio,winsound.SND_MEMORY)
@@ -437,12 +552,20 @@ class Terminal:
                 return say("이미지 첨부 해제")
             if self.model=="glimmer":
                 raise ValueError("이미지는 Qwen4 또는 미스트랄에서 사용하세요.")
-            path = Path(arg.strip('"')).expanduser()
+            append = arg.startswith('+')
+            path = Path(arg.removeprefix('+').strip().strip('"')).expanduser()
             if (not path.is_file() or path.stat().st_size>6*1024**2 or
                     path.suffix.lower() not in (".png",".jpeg",".jpg")):
                 raise ValueError("6 MiB 이하의 PNG 또는 JPEG 파일을 지정하세요.")
             mime = "png" if path.suffix.lower()==".png" else "jpeg"
-            self.image = "data:image/"+mime+";base64,"+base64.b64encode(path.read_bytes()).decode()
+            value = "data:image/"+mime+";base64,"+base64.b64encode(path.read_bytes()).decode()
+            if append and self.image:
+                previous = self.image if isinstance(self.image,list) else [self.image]
+                import vision
+                vision.validate(self.model, [*previous,value])
+                self.image = [*previous,value]
+            else:
+                self.image = value
             say("다음 한 번만 첨부 · "+path.name)
         elif op=="files":
             if not self.project:
@@ -496,6 +619,69 @@ class Terminal:
             return False
         if op == "help":
             say(HELP)
+        elif op == "speak":
+            if arg not in ("on", "off"):
+                raise ValueError("/speak on 또는 /speak off를 입력하세요.")
+            self.voice = None
+            if arg == "on":
+                if sys.platform != "win32":
+                    raise ValueError("문장별 낭독은 Windows에서 지원합니다.")
+                model = self.state.get("prefs", {}).get("piper", "")
+                if approve("다음 답변 한 번만 생성 중 소리 내어 읽습니다. Ctrl+C로 중지합니다. "
+                           "오프라인 Piper · " + (model or "기본 캐시의 한국어 음성")):
+                    self.voice = model
+            say("다음 답변을 낭독합니다." if self.voice is not None else "낭독을 껐습니다.")
+        elif op == 'once':
+            if not arg:
+                raise ValueError('한 번만 보낼 질문을 입력하세요.')
+            say('제어센터 대화·성능 기록, 기억과 첨부를 사용하지 않습니다. 터미널 기록과 엔진 캐시는 별도입니다.')
+            say(self.run('temporary',question=arg,model=self.model,effort=self.effort)['text'])
+        elif op == 'capabilities':
+            say(json.dumps(self.api('capabilities'),ensure_ascii=False,indent=2))
+        elif op == 'queue':
+            state = self.api('queue', action='list')
+            for row in state['items']:
+                say(f"{row['model']} · {row['pathway']} · {row['count']}문항 · {row['status']} · 우선순위 {row['priority']}")
+            pending = next((r for r in state['items'] if r['status']=='waiting'),None)
+            if not pending:
+                say('대기 중인 평가가 없습니다.')
+            elif arg == 'next' and approve(f"{MODELS[pending['model']]}에서 {pending['count']}문항을 실행합니다."):
+                item = self.api('queue',action='next',approved=True,id=pending['id'],after=state['after'])
+                say(self.run('evaluate',_job_id=item['id'])['text'])
+        elif op == "route":
+            item = self.api('recommend', question=arg)
+            say(f"{MODELS[item['model']]} · {item['effort']} · {item['basis']}")
+        elif op == 'note':
+            self.api('memory_save', text=arg, pinned=False)
+            say('관련된 질문에만 사용하도록 저장했습니다.')
+        elif op == 'lookup':
+            if not self.ids:
+                raise ValueError('공유 자료를 먼저 선택하세요.')
+            for hit in self.api('retrieve',query=arg,ids=self.ids)['hits']:
+                say(f"{hit['title']} {hit['line']}~{hit['end_line']}행 · {hit['quote']}")
+        elif op == 'table':
+            if len(self.ids) != 1:
+                raise ValueError('계산할 공유 자료 한 개를 선택하세요.')
+            say(self.api('table_preview',id=self.ids[0],question=arg)['summary'])
+        elif op == 'adapter':
+            if not arg:
+                say(json.dumps(self.api('qwen_adapters'),ensure_ascii=False,indent=2))
+            elif arg in ('stock','r16','v2-r32','v3-main','v3-focus'):
+                self.qwen_profile = {'adapter':arg}
+                say('Qwen4 요청 설정 · '+arg+' · 실제 적용은 요청 시 확인합니다.')
+            else:
+                raise ValueError('지원하는 어댑터를 확인하세요.')
+        elif op == 'compare':
+            if not arg:
+                raise ValueError('비교할 질문을 입력하세요.')
+            if approve('모델을 순서대로 바꿔 질문과 선택 자료를 비교·검토하고 이전 모델을 복원합니다.'):
+                value = self.run('compare',question=arg,ids=list(self.ids),approved=True,synthesize=True)
+                for row in value['results']:
+                    say(MODELS[row['model']]+' · '+(row.get('answer') or row.get('error','')))
+                if value.get('synthesis'):
+                    say('교차 검토 · '+value['synthesis']['answer'])
+                for warning in value.get('warnings',[]):
+                    say(warning)
         elif op == "model":
             self.choose_model(arg)
         elif op == "threads":

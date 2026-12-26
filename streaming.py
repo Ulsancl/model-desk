@@ -136,6 +136,18 @@ def _consume(response, on_event, cancel):
             if changed:
                 counters.update(changed)
                 on_event(changed)
+        progress = _obj(packet.get("prompt_progress"))
+        total = progress.get('total')
+        done = progress.get('processed',progress.get('done'))
+        if type(total) is int and type(done) is int and 0 <= done <= total and total > 0:
+            on_event({'prefill_ratio':round(done/total,4)})
+        timings = _obj(packet.get('timings'))
+        restore = timings.get('cache_restore_ms')
+        if type(restore) in (int,float) and 0 <= restore < 86400000:
+            on_event({'cache_restore_ms':restore})
+        reason = timings.get('cache_miss_reason')
+        if isinstance(reason,str) and reason in ('empty','evicted','prefix_changed','invalid','disabled'):
+            on_event({'cache_miss':reason})
         choices = packet.get("choices")
         if not isinstance(choices, list) or not choices:
             continue

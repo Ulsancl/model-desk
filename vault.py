@@ -3,6 +3,8 @@ import json
 import math
 import sqlite3
 import time
+
+import search_index
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +16,27 @@ _PERFORMANCE = {
     'accepted_tokens': 'INTEGER',
     'decode_rate': 'REAL',
 }
+
+
+def memory_key(text):
+    """저장·선택·삭제에서 같은 기억으로 취급할 기준. 표시할 원문은 유지한다."""
+    return ' '.join(text.casefold().split())
+
+
+def _memory_groups(db):
+    # 최대 100건이다. 이전 버전의 중복 행도 읽을 때는 변경하지 않는다.
+    groups = {}
+    for row in db.execute('SELECT id,text,pinned,importance,updated FROM memories '
+                          'ORDER BY pinned DESC,importance DESC,updated DESC,id DESC'):
+        groups.setdefault(memory_key(row['text']), []).append(row)
+    return groups
+
+
+def _existing_key(groups, pk):
+    for key, rows in groups.items():
+        if any(row['id'] == pk for row in rows):
+            return key
+    raise ValueError('기억을 찾을 수 없습니다.')
 
 
 def checked_metrics(values):
@@ -51,6 +74,12 @@ class Vault:
             # Serialize the schema check and changes if two launchers start
             # together. Older turns keep NULL for previously unrecorded data.
             db.execute('BEGIN IMMEDIATE')
+            search_index.initialize(db)
+            memory_columns = {r['name'] for r in db.execute('PRAGMA table_info(memories)')}
+            # Notes saved before pin controls existed were always applied.
+            for name, default in (('pinned', 1), ('importance', 0)):
+                if name not in memory_columns:
+                    db.execute(f'ALTER TABLE memories ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(turns)')}
             for name, kind in {**_PERFORMANCE, 'details': 'TEXT', 'first_visible': 'REAL', 'copied': 'INTEGER DEFAULT 0'}.items():
                 if name not in columns:
@@ -83,34 +112,54 @@ class Vault:
             row = db.execute('SELECT value FROM settings WHERE id=2').fetchone()
             return {**defaults, **(json.loads(row[0]) if row else {})}
 
-    def memories(self):
+    def memories(self, detailed=False):
         with self.connection() as db:
-            return [dict(row) for row in db.execute('SELECT id,text FROM memories ORDER BY updated DESC,id DESC')]
+            rows = [group[0] for group in _memory_groups(db).values()]
+        rows.sort(key=lambda row: (row['updated'] or 0, row['id']), reverse=True)
+        if not detailed:
+            return [dict(id=row['id'], text=row['text']) for row in rows]
+        return [dict(id=row['id'], text=row['text'], pinned=bool(row['pinned']),
+                     importance=row['importance']) for row in rows]
 
-    def save_memory(self, text, pk=None):
+    def save_memory(self, text, pk=None, *, pinned=None, importance=None):
         from projects import _SECRET
         if (not isinstance(text,str) or not 1 <= len(text.strip()) <= 1000 or
                 _SECRET.search(text) or '\x00' in text):
             raise ValueError('인증 정보 없이 공통 기억을 1~1,000자로 입력하세요.')
-        args = (text.strip(),time.time_ns())
+        if pinned is not None and type(pinned) is not bool:
+            raise ValueError('기억의 고정 여부를 확인하세요.')
+        if importance is not None and (type(importance) is not int or not 0 <= importance <= 5):
+            raise ValueError('기억 중요도는 0~5 사이의 정수여야 합니다.')
+        args = (text.strip(),time.time_ns(),pinned,importance)
         try:
             with self.connection() as db:
                 db.execute('BEGIN IMMEDIATE')
+                groups = _memory_groups(db)
+                old_key = _existing_key(groups, int(pk)) if pk else None
+                key = memory_key(text)
+                if key in groups and key != old_key:
+                    raise ValueError('같은 내용이 이미 저장되어 있습니다.')
                 if pk:
-                    if not db.execute('UPDATE memories SET text=?, updated=? WHERE id=?',(*args,int(pk))).rowcount:
-                        raise ValueError('기억을 찾을 수 없습니다.')
+                    # 이전 표기까지 같은 트랜잭션에서 정리해야 수정 전 내용이 다시 보이지 않는다.
+                    db.executemany('DELETE FROM memories WHERE id=?',
+                                   [(row['id'],) for row in groups[old_key] if row['id'] != int(pk)])
+                    db.execute('UPDATE memories SET text=?, updated=?, pinned=coalesce(?,pinned), '
+                               'importance=coalesce(?,importance) WHERE id=?', (*args,int(pk)))
                 else:
-                    if db.execute('SELECT count(*) FROM memories').fetchone()[0]>=100:
+                    if len(groups) >= 100:
                         raise ValueError('공통 기억을 최대 100개까지 보관할 수 있습니다.')
-                    pk = db.execute('INSERT INTO memories(text,updated) VALUES(?,?)',args).lastrowid
+                    pk = db.execute('INSERT INTO memories(text,updated,pinned,importance) '
+                                    'VALUES(?,?,coalesce(?,1),coalesce(?,0))',args).lastrowid
             return {'id':int(pk)}
         except sqlite3.IntegrityError:
             raise ValueError('같은 내용이 이미 저장되어 있습니다.') from None
 
     def forget(self, pk):
         with self.connection() as db:
-            if not db.execute('DELETE FROM memories WHERE id=?',(int(pk),)).rowcount:
-                raise ValueError('기억을 찾을 수 없습니다.')
+            db.execute('BEGIN IMMEDIATE')
+            groups = _memory_groups(db)
+            rows = groups[_existing_key(groups, int(pk))]
+            db.executemany('DELETE FROM memories WHERE id=?', [(row['id'],) for row in rows])
 
     def save(self, title, body, kind='note'):
         if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
@@ -120,7 +169,16 @@ class Vault:
         with self.connection() as db:
             pk = db.execute('INSERT INTO materials(title,kind,body,created) VALUES(?,?,?,?)',
                             (title.strip()[:180], kind, body, time.time_ns() // 1000000)).lastrowid
+            search_index.update(db, pk, body)
             return {'id': pk}
+
+    def retrieve(self, query, ids, limit=5):
+        with self.connection() as db:
+            return search_index.retrieve(db, query, ids, limit)
+
+    def verify_quote(self, hit, quote):
+        with self.connection() as db:
+            return search_index.verify_quote(db, hit, quote)
 
     def material(self, pk):
         with self.connection() as db:

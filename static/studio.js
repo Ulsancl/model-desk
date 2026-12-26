@@ -34,6 +34,7 @@ function modeStrip(){
 function chatOptions(){
  return {
   web_query:webEnabled()?query.trim():'',provider:chosenProvider(),
+  ...(mode==='docs'&&ids.length===1&&tableChoice?.id===ids[0]&&tableChoice.question===draft?{table_plan:tableChoice.plan}:{}),
   qmd:(mode==='docs'||mode==='agent')&&qmd,serena:!!(isCode()&&project&&serena)
  };
 }
@@ -54,7 +55,7 @@ function paintStream(){
   panel.querySelector('ol').innerHTML=steps.map(x=>'<li>'+esc(x)+'</li>').join('');
  }
  $('#live-text').textContent=liveText;
- $('#live-stats').textContent=telemetry(busy||{});
+ $('#live-stats').textContent=(busy?.phase==='prefill'&&busy.prefill_ratio!=null?'입력 처리 '+fmt(busy.prefill_ratio*100)+'% · ':'')+telemetry(busy||{});
  if(bottom)sc.scrollTop=sc.scrollHeight;
 }
 function liveAnswer(){
@@ -93,12 +94,13 @@ function turnDetails(t){
  const info=(steps.length?`<details class="activity"><summary>작업 내역 · ${steps.length}단계</summary><ol>${steps.map(x=>'<li>'+esc(x)+'</li>').join('')}</ol></details>`:'')+
  (links?`<details class="evidence"><summary>참고 자료 · ${refs.length}개</summary><ol>${links}</ol></details>`:'');
  return `${d.compacted?'<small class="summary-mark">앞선 대화 요약 사용</small>':''}${d.warning?'<div class="warning">'+esc(d.warning)+'</div>':''}<small class="muted metrics">${d.mode?modes[d.mode][0]+' · '+esc(d.effort?.toUpperCase())+' · ':''}${fmt(t.seconds)}초 · 출력 ${fmt(t.completion)} 토큰</small>
- <small class="muted metrics">${telemetry(t)}</small>${info}
+ <small class="muted metrics">${telemetry(t)}</small>${auditTrail(t,turns.indexOf(t))}${info}
  ${d.edit?btn('review',icon('file-code-2',16)+'변경 전후 보기','secondary review',d.edit):''}`;
 }
 function projectReset(path){
  if(path!==project){
   project=path;serena=false;files=[];editing=null;contextInfo=null;compact=false;treeCache=null;lastTest=null;
+  tableChoice=qwenChoice=null;
   if(thread){thread=0;turns=[];ids=[];}
  }
 }
@@ -121,12 +123,13 @@ async function review(id){
  reviewID=id;
  const diff=r.diff.split('\n').map(line=>'<span class="'+(line.startsWith('+')?'added':line.startsWith('-')?'removed':'')+'">'+esc(line)+'</span>').join('\n');
  const action=r.status==='pending'?btn('apply','승인하고 적용','primary',id):r.status==='applied'?btn('undo','되돌리기','secondary',id)+btn('test-dialog','검사 실행','primary'):'복원 완료';
- modal('변경 전후 · '+r.files.length+'개 파일','<code class="location">'+esc(project)+'</code><pre class="diff">'+diff+'</pre>',btn('close','닫기','secondary')+action,true);
+ modal('변경 전후 · '+r.files.length+'개 파일','<code class="location">'+esc(project)+'</code><pre class="diff">'+diff+'</pre>',btn('close','닫기','secondary')+(['pending','applied'].includes(r.status)?btn('compare-tests','변경 전후 검사','secondary',id):'')+action,true);
 }
-function testDialog(){
+function testDialog(proposal=''){
  modal('프로젝트 검사','<code class="location">'+esc(project)+'</code>'+
  field('검사 종류','<select id="test-kind">'+Object.entries(testTypes).map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('')+'</select>')+
- '<div class="warning">테스트는 이 PC의 권한으로 프로젝트 코드를 실행합니다. 신뢰하는 코드와 변경 사항만 승인하세요.</div>',foot('승인하고 실행','test-run'));
+ (proposal?'<div class="warning">기준본과 수정안의 복사본에서 같은 검사를 두 번 실행합니다. 복사본은 보안 격리를 제공하지 않습니다.</div>':'')+
+ '<div class="warning">테스트는 이 PC의 권한으로 프로젝트 코드를 실행합니다. 신뢰하는 코드와 변경 사항만 승인하세요.</div>',foot('승인하고 실행','test-run',proposal));
 }
 function showTest(){
  modal(lastTest.ok?'검사 통과':'검사 실패',`<h3>${testTypes[lastTest.kind]}</h3><pre class="read">${esc(lastTest.text)}</pre>`,
@@ -137,9 +140,9 @@ async function studioAction(a,k){
  switch(a){
  case 'mode':mode=k;chooseEffort();draw();$('#question').focus({preventScroll:true});break;
  case 'cancel':{
-  if(!busy?.id||busy.op!=='chat'||busy.cancelling)break;
+  if(!busy?.id||!stoppable(busy)||busy.cancelling)break;
   const id=busy.id;
-  const current=()=>busy?.id===id&&busy.op==='chat'&&busy.active!==false&&!busy.saved;
+  const current=()=>busy?.id===id&&stoppable(busy)&&busy.active!==false&&!busy.saved;
   if(!current())break;
   try{await api('cancel',{id});}
   catch(e){if(current())throw e;break;}
@@ -161,7 +164,8 @@ async function studioAction(a,k){
   await review(k);break;
  }
  case 'test-dialog':testDialog();break;
- case 'test-run':await run('test',{project,kind:$('#test-kind').value,approved:true});break;
+ case 'compare-tests':if(!k||k!==reviewID)throw Error('수정안을 다시 열어 주세요.');testDialog(k);break;
+ case 'test-run':await run('test',{project,kind:$('#test-kind').value,proposal:k||undefined,approved:true});break;
  case 'repair':
   if(!lastTest||lastTest.project!==project)throw Error('프로젝트를 다시 확인하세요.');
   mode='agent';chooseEffort();
@@ -187,10 +191,10 @@ function useHistory(data){
  contextInfo=data.context||null;
 }
 function clearSent(){
- files=[];picture=null;editing=null;compact=false;loadingImage=0;
+ tableChoice=null;files=[];picture=null;editing=null;compact=false;loadingImage=0;
 }
 function resetExtras(){
- clearSent();contextInfo=null;web=false;provider='';query='';treeCache=null;hideSuggestions();
+ qwenChoice=null;clearSent();contextInfo=null;web=qmd=serena=false;provider='';query='';treeCache=null;hideSuggestions();
 }
 function checkExtras(){
  if(loadingImage)throw Error('이미지를 확인하고 있습니다.');
@@ -199,7 +203,7 @@ function checkExtras(){
  if(editing&&(!hasHistory()||editing.id!==turns[editing.index]?.id))throw Error('원본 대화를 열어 질문을 다시 선택하세요.');
 }
 function requestExtras(){
- return {...(picture?{image:picture.url}:{}),files:[...files],...(editing?{branch:editing.id}:{}),compact:!!(hasHistory()&&compact)};
+ return {...(model==='qwen'&&qwenChoice?{qwen_profile:qwenChoice}:{}),...(picture?{image:picture.photos.length>1?picture.photos.map(p=>p.url):picture.url}:{}),files:[...files],...(editing?{branch:editing.id}:{}),compact:!!(hasHistory()&&compact)};
 }
 function pastSources(t){
  const sources=[...(t.sources||[]).map(s=>['paperclip',s.title]),...(t.details?.files||[]).map(p=>['file-code-2',p])];
@@ -268,6 +272,11 @@ function quickControls(){
  ${btn('mention','<kbd>@</kbd> 파일','quick')}
  ${btn('web',icon('search',14)+'웹 검색','quick'+(webEnabled()?' chosen':''))}
  ${btn('memories',icon('notebook-text',15)+'공통 기억'+(n&&S.prefs?.memory?' '+n:''),'quick')}
+ ${btn('recommend',icon('cpu',14)+'모델 비교','quick')}
+ ${btn('private-ask',icon('message-square',14)+'임시 질문','quick')}
+ ${model==='qwen'?btn('adapter',esc(qwenChoice?.adapter||'LoRA'),'quick'):''}
+ ${mode==='docs'&&ids.length===1?btn('table',icon('sliders-horizontal',14)+'표 계산','quick'):''}
+ ${mode==='docs'&&tableChoice&&ids.length===1&&tableChoice.id===ids[0]?btn('clear-plan','지정 조건 해제','quick chosen'):''}
  <span>Enter로 전송</span></div>`;
 }
 function contextButton(){
@@ -285,38 +294,46 @@ function contextDialog(){
  <p class="helper">다음 질문을 보낼 때 이전 대화를 요약합니다. 원래 대화 기록은 남지만 세부 내용이 요약에서 빠질 수 있습니다. 문맥이 한도에 가까워지면 자동으로 요약합니다.</p>`,foot(compact?'예약 취소':'다음 질문에서 요약','compact'));
 }
 function editPast(index){
- if(busy)throw Error('현재 작업이 끝나면 수정할 수 있습니다.');
+ if(busy||loadingImage)throw Error('현재 작업이 끝나면 수정할 수 있습니다.');
  const turn=turns[index];
  if(!turn?.id)return;
- const backup=editing?.backup||{ids,draft,picture,files,compact,mode,effort,web,query,provider,qmd,serena};
+ const backup=editing?.backup||{ids,draft,picture,files,compact,mode,model,effort,web,query,provider,qmd,serena,tableChoice,qwenChoice};
  editing={index,id:turn.id,backup};
+ tableChoice=null;qwenChoice=turn.details?.qwen_profile||null;
  picture=null;compact=false;files=turn.details?.files?.slice()||[];draft=turn.question;
  query='';web=qmd=serena=false;provider='';mode=turn.details?.mode||'chat';chooseEffort();
  ids=turn.sources.map(s=>s.id).filter(id=>S.materials.some(m=>m.id===id));
  draw();$('#question').focus();
  if(turn.details?.image)toast('이전 이미지를 다시 첨부하세요.');
 }
-async function addPicture(file){
+async function addPicture(input){
  if(busy)throw Error('작업을 마친 뒤 이미지를 첨부하세요.');
  if(model==='glimmer')throw Error('이미지를 첨부하려면 Qwen4 또는 Mistral 5 Nano를 선택하세요.');
- if(!['image/png','image/jpeg'].includes(file.type)||!file.size||file.size>6*1024**2)throw Error('6 MiB 이하의 PNG 또는 JPEG 이미지 한 장을 선택하세요.');
+ const group=Array.isArray(input)?input:[input];
+ if(group.length<1||group.length>4||group.some(f=>!['image/png','image/jpeg'].includes(f.type)||!f.size)
+    ||group.reduce((n,f)=>n+f.size,0)>6*1024**2)throw Error('PNG 또는 JPEG는 최대 4장, 합계 6 MiB까지 첨부할 수 있습니다.');
  const ticket=loadingImage=Symbol();
  try{
-  const url=await new Promise((resolve,reject)=>{
-   const reader=new FileReader();
-   reader.onload=()=>resolve(reader.result);
-   reader.onerror=()=>reject(Error('파일을 읽을 수 없습니다.'));
-   reader.readAsDataURL(file);
-  });
-  const image=new Image();image.src=url;
-  try{await image.decode();}catch{throw Error('이미지를 열 수 없습니다. PNG 또는 JPEG를 확인하세요.');}
-  if(ticket!==loadingImage||model==='glimmer')return;
-  picture={url,name:file.name||'스크린샷'};refreshAdditions();$('#question')?.focus();
+  const photos=[];
+  let pixels=0;
+  for(const file of group){
+   const url=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();reader.onload=()=>resolve(reader.result);
+    reader.onerror=()=>reject(Error('파일을 읽을 수 없습니다.'));reader.readAsDataURL(file);
+   });
+   const image=new Image();image.src=url;
+   try{await image.decode();}catch{throw Error('이미지를 열 수 없습니다. PNG 또는 JPEG를 확인하세요.');}
+   if(ticket!==loadingImage||model==='glimmer')return;
+   pixels+=image.naturalWidth*image.naturalHeight;
+   if(pixels>16777216||Math.max(image.naturalWidth,image.naturalHeight)>8192)throw Error('한 변 8,192픽셀, 합계 16,777,216픽셀 이내로 줄이세요.');
+   photos.push({url,name:file.name||'스크린샷'});
+  }
+  picture={...photos[0],photos,name:photos.length===1?photos[0].name:photos[0].name+' 외 '+(photos.length-1)+'장'};
+  refreshAdditions();$('#question')?.focus();
  }finally{if(ticket===loadingImage)loadingImage=0;}
 }
 function receivePicture(list){
- if(list.length!==1)return warn(Error('이미지는 한 번에 한 장씩 첨부하세요.'));
- addPicture(list[0]).catch(warn);
+ addPicture(Array.from(list)).catch(warn);
 }
 document.addEventListener('paste',e=>{
  const list=e.clipboardData?.files;
@@ -437,7 +454,7 @@ function memoryDialog(){
  ${toggle('use-mem0','Mem0로 관련 기억 찾기',prefs.mem0)}
  <small class="muted">Mem0는 로컬에서 검색합니다. 처음 사용할 때 실행 환경과 모델을 내려받을 수 있습니다.</small>
  <div class="title-row memories-title"><h3>저장된 기억 · ${items.length}</h3>${btn('edit-memory',icon('plus',16)+'기억 추가','secondary')}</div>
- ${items.map(m=>`<div class="memory-entry"><p>${esc(m.text)}</p>${ib('edit-memory','pen-line','기억 수정',m.id)}${ib('delete-memory','trash-2','기억 삭제',m.id)}</div>`).join('')||'<div class="memory-example">예시 · 답변은 한국어로 하고, 계산 결과에는 단위를 표시해 줘.</div>'}`,
+ ${items.map(m=>`<div class="memory-entry"><p><small>${m.pinned?'고정 선호':'관련 질문에만'} · 중요도 ${Number(m.importance||0)}</small><br>${esc(m.text)}</p>${ib('edit-memory','pen-line','기억 수정',m.id)}${ib('delete-memory','trash-2','기억 삭제',m.id)}</div>`).join('')||'<div class="memory-example">예시 · 답변은 한국어로 하고, 계산 결과에는 단위를 표시해 줘.</div>'}`,
  btn('close','닫기','primary'),true);
 }
 function preferenceCards(){
@@ -479,7 +496,7 @@ async function workspaceAction(a,k){
   if(model==='glimmer')throw Error('Qwen4 또는 Mistral 5 Nano에서 이미지를 첨부하세요.');
   $('#picture-file').click();break;
  case 'remove-picture':picture=null;loadingImage=0;refreshAdditions();break;
- case 'enlarge':modal('첨부 이미지',`<img class="full-photo" src="${picture.url}" alt="${esc(picture.name)}">`,'',true);break;
+ case 'enlarge':modal('첨부 이미지',picture.photos.map(p=>`<p>${esc(p.name)}</p><img class="full-photo" src="${p.url}" alt="${esc(p.name)}">`).join(''),'',true);break;
  case 'remove-file':{
   const [path]=files.splice(Number(k),1);
   draft=draft.replaceAll('@'+path+' ','');
@@ -491,17 +508,19 @@ async function workspaceAction(a,k){
  case 'listen':if(busy)throw Error('현재 작업을 마친 뒤 실행하세요.');toolDialog('piper',turns[k].answer);break;
  case 'branch':editPast(Number(k));break;
  case 'cancel-branch':
-  ({ids,draft,picture,files,compact,mode,effort,web,query,provider,qmd,serena}=editing.backup);
+  if(!editing||busy?.op==='chat')break;
+  loadingImage=0;
+  ({ids,draft,picture,files,compact,mode,model,effort,web,query,provider,qmd,serena,tableChoice,qwenChoice}=editing.backup);
   editing=null;draw();break;
  case 'memories':memoryDialog();break;
  case 'edit-memory':{
-  const text=S.memories?.find(m=>m.id===Number(k))?.text||'';
-  modal(k?'기억 수정':'기억 추가',field('기억할 내용','<textarea id="memory-text" rows="5" maxlength="1000">'+esc(text)+'</textarea>','기억 한 개에 최대 1,000자까지, 총 100개를 저장할 수 있습니다.'),btn('memories','취소','secondary')+btn('save-memory','저장','primary',k));$('#memory-text').focus();break;
+  const note=S.memories?.find(m=>m.id===Number(k)),text=note?.text||'';
+  modal(k?'기억 수정':'기억 추가',field('기억할 내용','<textarea id="memory-text" rows="5" maxlength="1000">'+esc(text)+'</textarea>','기억 한 개에 최대 1,000자까지, 총 100개를 저장할 수 있습니다.')+toggle('pin-note','고정 선호로 모든 대화에 사용',note?.pinned??false)+field('중요도 · 0~5','<input id="importance" type="number" min="0" max="5" value="'+Number(note?.importance||0)+'">'),btn('memories','취소','secondary')+btn('save-memory','저장','primary',k));$('#memory-text').focus();break;
  }
  case 'save-memory':case 'delete-memory':{
   if(a==='delete-memory'&&!confirm('이 기억을 삭제할까요?'))break;
   const data=k?{id:Number(k)}:{};
-  if(a==='save-memory')data.text=$('#memory-text').value.trim();
+  if(a==='save-memory')Object.assign(data,{text:$('#memory-text').value.trim(),pinned:$('#pin-note').checked,importance:Number($('#importance').value)});
   await api(a==='save-memory'?'memory_save':'memory_delete',data);await sync();draw();memoryDialog();break;
  }
  case 'integrations':go('settings');$('#integrations').scrollIntoView({block:'center'});break;

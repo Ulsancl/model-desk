@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import vision
+import qwen_profiles
 from streaming import check_cancel, interruptible, metrics, stream_chat
 
 _LOOPBACK = "127.0.0.1"
@@ -124,9 +125,14 @@ def _probe(model: str, cancel=None) -> dict:
                 if isinstance(item, dict) and item.get("id") == _ALIAS[model]:
                     arch = item.get("architecture")
                     modalities = (arch if isinstance(arch, dict) else item).get("input_modalities")
+                    info = {"ready": True}
                     if isinstance(modalities, list) and modalities:
-                        return {"ready": True, "vision": "image" in modalities}
-                    return {"ready": True}
+                        info["vision"] = "image" in modalities
+                    for key in ("context_length", "n_ctx", "max_model_len", "context_window"):
+                        if type(item.get(key)) is int and item[key] > 0:
+                            info["context_length"] = item[key]
+                            break
+                    return info
     raise RuntimeError(f"{_PORT[model]} 포트에서 다른 서비스가 응답했습니다.")
 
 
@@ -165,6 +171,7 @@ def _launch(model: str, folder: Path) -> subprocess.Popen:
                 "--repeat-penalty", "1", "--cache-ram-bytes", "0", "--cache-ram-reserve-bytes",
                 "6442450944", "--cache-disk", folder / "gufo/continuation-cache-q4-8060s-v1",
                 "--cache-disk-bytes", "17179869184"]
+        args.extend(qwen_profiles.launch_args())
         projector = folder / _PROJECTOR
         if projector.is_file():
             args.extend(["--mmproj", projector])
@@ -212,6 +219,7 @@ class Hosts:
         with self._lock:
             child = self._child(model)
             online = False
+            info = {}
             error = ""
             loading = bool(child and not child.ready_once)
             try:
@@ -240,6 +248,17 @@ class Hosts:
                 detail = str(exc)
             result = dict(installed=not missing, online=online, owned=bool(child),
                           loading=loading, detail=detail)
+            if online:
+                advertised = info.get("vision")
+                if model == "mistral" and info.get("nativeVision") is True:
+                    advertised = True
+                if model == "qwen" and child and not (base / _PROJECTOR).is_file():
+                    advertised = False
+                result["vision"] = advertised if type(advertised) is bool else None
+                for key in ("context_length","n_ctx","max_model_len","context_window"):
+                    if type(info.get(key)) is int and info[key] > 0:
+                        result["context_tokens"] = info[key]
+                        break
             if error:
                 result["error"] = error
             return result
@@ -302,8 +321,13 @@ class Hosts:
                 raise RuntimeError("서버 종료를 기다리고 있습니다.") from exc
             self._children.pop(model, None)
 
+    def qwen_adapters(self, cancel=None):
+        if _probe("qwen", cancel).get("ready") is not True:
+            raise RuntimeError("Qwen4 엔진이 아직 준비되지 않았습니다.")
+        return qwen_profiles.registry(_request("qwen", "/lora-adapters", cancel=cancel))
+
     def chat(self, model: str, messages: list[dict], effort: str, max_tokens: int,
-             native: bool = True, *, on_event=None, cancel=None) -> dict:
+             native: bool = True, *, on_event=None, cancel=None, qwen_profile=None) -> dict:
         if model not in _PORT:
             raise ValueError("지원하지 않는 모델입니다.")
         levels = {"qwen": ("off", "low", "high", "xhigh"), "mistral": ("low", "high", "max")}
@@ -311,6 +335,9 @@ class Hosts:
             raise ValueError("추론 강도와 출력 토큰 수를 확인하세요.")
         payload = dict(model=_ALIAS[model], messages=messages, stream=False,
                        reasoning_effort=effort, **_SAMPLING[model])
+        if qwen_profile is not None and model != "qwen":
+            raise ValueError("Qwen4 프로필은 Qwen4에만 사용할 수 있습니다.")
+        adapter = None
         visual = vision.has_image(model, messages)
         if max_tokens:
             payload["max_tokens"] = max_tokens
@@ -326,6 +353,14 @@ class Hosts:
             if info.get("ready") is not True:
                 raise RuntimeError(info.get("error") or "엔진이 아직 준비되지 않았습니다.")
             mode = _image_mode(model, info, self._child(model)) if visual else "fast"
+            if model == "qwen":
+                if qwen_profile is not None:
+                    registry = qwen_profiles.registry(_request(model, "/lora-adapters", cancel=cancel))
+                    adapter = qwen_profiles.configure(payload, qwen_profile, registry)
+                    if not native:
+                        payload["temperature"] = 0
+                elif effort == "off":
+                    payload["reasoning_effort"] = "none"
             if visual:
                 # Do not capture an image turn in Gufo's continuation cache.
                 payload["cache_prompt"] = False
@@ -345,8 +380,11 @@ class Hosts:
                             and info.get("centerProfile") == "turbolong"):
                         payload["model"] = "m5-code-high"
                 payload["return_progress"] = True
-                return stream_chat(_PORT[model], payload, on_event=on_event, cancel=cancel,
-                                   headers=headers)
+                answer = stream_chat(_PORT[model], payload, on_event=on_event, cancel=cancel,
+                                     headers=headers)
+                if adapter is not None:
+                    answer["qwen_adapter"] = qwen_profiles.confirm_selection(adapter, answer)
+                return answer
             if visual:
                 try:
                     data = _request(model, "/v1/chat/completions", payload, timeout=21600,
@@ -365,7 +403,10 @@ class Hosts:
                 raise RuntimeError("생성이 완료되지 않았습니다. 출력 한도와 엔진 설정을 확인하세요.")
             if not isinstance(text, str) or not text.strip():
                 raise RuntimeError("답변이 비어 있습니다. 출력 토큰 수를 늘리거나 추론 강도를 낮춰 보세요.")
-            return dict(text=text.strip(), **metrics(data))
+            answer = dict(text=text.strip(), **metrics(data))
+            if adapter is not None:
+                answer["qwen_adapter"] = qwen_profiles.confirm_selection(adapter, data)
+            return answer
         except OSError as exc:
             raise RuntimeError(f"로컬 모델 서버에 연결할 수 없습니다. 포트 {_PORT[model]}") from exc
         finally:

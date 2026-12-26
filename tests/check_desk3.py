@@ -65,11 +65,13 @@ def check_session(page, case, port, service):
 
     command("/mem")
     click("edit-memory")
+    assert not page.is_checked("#pin-note")
     page.fill("#memory-text", "첫 기억")
     click("save-memory")
     page.wait_for_selector(".memory-entry")
     click("edit-memory", 1)
     page.fill("#memory-text", "출처와 날짜를 표시해 줘.")
+    page.check("#pin-note")
     click("save-memory")
     page.locator(".memory-entry").filter(has_text="출처와 날짜").wait_for()
     for enabled in (False, True):

@@ -196,6 +196,108 @@ def _rpc(proc, seq, method, params):
     raise RuntimeError("Serena에서 요청에 맞는 응답을 받지 못했습니다.")
 
 
+def _qmd_input(entry, query):
+    """Only use the multiline contract with the verified, pinned CLI package."""
+    semantic = "vec: " + query
+    if not entry:
+        return semantic
+    try:
+        path = Path(entry[-1])
+        package = json.loads((path.parent.parent / "package.json").read_text("utf-8"))
+        if (package.get("name"), package.get("version")) != ("@tobilu/qmd", "2.9.0"):
+            return semantic
+    except (OSError, ValueError, AttributeError):
+        return semantic
+    # Put identifiers first. Quoting makes a hyphen an identifier separator,
+    # never a negation. Preserve the complete original text for the vector.
+    exact = re.findall(r"(?<![A-Za-z0-9_])(?:[A-Za-z]+[-_./:]\w*?[0-9]+(?:[-_.][A-Za-z0-9]+)*"
+                       r"|[A-Za-z]+[0-9]+|[A-Za-z_][A-Za-z0-9_]*(?=\())(?![A-Za-z0-9_])", query, re.ASCII)
+    words = list(dict.fromkeys(exact or re.findall(r"[\w]+(?:[-.][\w]+)*", query)))[:20]
+    if not words:
+        return semantic
+    return "lex: " + " ".join(f'"{w}"' for w in words) + "\n" + semantic
+
+
+def _mcp_text(result):
+    if not isinstance(result, dict):
+        raise RuntimeError("Serena 응답 형식이 잘못되었습니다.")
+    body = _clean("\n".join(item["text"] for item in result.get("content", [])
+                             if isinstance(item, dict) and item.get("type") == "text"
+                             and isinstance(item.get("text"), str)))
+    if result.get("isError") or not body:
+        raise RuntimeError(body or "Serena에서 결과를 가져오지 못했습니다.")
+    return body
+
+
+def _reference_target(text, symbol, folder):
+    """Only a unique, local definition may lead to a second tool call."""
+    from projects import _target
+    try:
+        result = json.loads(text)
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict):
+            return None
+        name, rel = result.get("name_path"), result.get("relative_path")
+        if (not isinstance(name, str) or not isinstance(rel, str) or len(name) > 512
+                or not (name == symbol or name.endswith("/" + symbol))
+                or not _target(folder, rel).is_file()):
+            return None
+        return {"name_path": name, "relative_path": rel}
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def _serena_query(proc, folder, symbol):
+    init = _rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                       "clientInfo": {"name": "local-model-center", "version": "1.0"}})
+    _rpc(proc, None, "notifications/initialized", {})
+    # Older local servers do not advertise discovery. Preserve their definition-only path.
+    capabilities = init.get("capabilities", {}) if isinstance(init, dict) else {}
+    tools = None
+    seq = 2
+    if isinstance(capabilities, dict) and "tools" in capabilities:
+        tools = set()
+        params = {}
+        for _ in range(4):
+            page = _rpc(proc, seq, "tools/list", params)
+            seq += 1
+            if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+                raise RuntimeError("Serena 도구 목록을 읽을 수 없습니다.")
+            tools.update(t["name"] for t in page["tools"] if isinstance(t, dict) and isinstance(t.get("name"), str))
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+                break
+            params = {"cursor": cursor}
+
+    def call(name, args):
+        nonlocal seq
+        result = _rpc(proc, seq, "tools/call", {"name": name, "arguments": args})
+        seq += 1
+        return _mcp_text(result)
+
+    body = ""
+    if tools is None or "find_symbol" in tools:
+        body = call("find_symbol", {"name_path_pattern": symbol, "include_body": False, "max_answer_chars": 32000})
+    if tools is None:
+        return body
+    target = _reference_target(body, symbol, folder) if body else None
+    if target and "find_referencing_symbols" in tools:
+        refs = call("find_referencing_symbols", {**target, "max_answer_chars": 16000})
+        return body + "\n\n참조 위치 · 호출 및 관련 테스트 후보\n" + refs[:16000]
+    if "search_for_pattern" in tools and re.fullmatch(r"[\w./]+", symbol):
+        # Literal lookup only, in non-ignored project source files. Never send a user regex.
+        name = re.split(r"[./]", symbol)[-1]
+        if name:
+            refs = call("search_for_pattern", {"substring_pattern": r"\b" + re.escape(name) + r"\b",
+                        "restrict_search_to_code_files": True, "skip_ignored_files": True,
+                        "multiline": False, "max_answer_chars": 12000})
+            return (body + "\n\n텍스트 일치 후보 · 동일 심볼의 호출로 확정하지 않음\n" + refs[:12000]).strip()
+    if not body:
+        raise RuntimeError("Serena가 심볼 또는 코드 검색 도구를 제공하지 않습니다.")
+    return body + "\n\n참조 탐색 미지원 또는 정의가 여러 개여서 위치만 표시합니다."
+
+
 class SharedTools:
     def __init__(self, data_dir: Path):
         self.home = Path(data_dir).resolve()
@@ -291,11 +393,21 @@ class SharedTools:
         if not indexing:
             if not db.is_file() or not model.is_file():
                 raise ValueError("검색 색인 또는 임베딩 파일을 찾을 수 없습니다. 다시 색인하세요.")
-            # vsearch also loads a 1.7B expansion model. A typed query uses only Qwen3.
-            body = _run([*cmd, "query", "vec: " + query, "--no-rerank",
-                         "-c", "evidence", "-n", "5", "--format", "md"],
-                        self.home, 300, env)
-            return f"검색 폴더 · {folder}\n\n" + (body or "일치하는 자료가 없습니다.")
+            # A typed lex + vec document invokes QMD's reciprocal rank fusion,
+            # without loading a separate query expansion or reranking model.
+            document = _qmd_input(cmd[:-2], query)
+            flags = ["--no-rerank", "-c", "evidence", "-n", "5", "--format", "md"]
+            try:
+                body = _run([*cmd, "query", document, *flags], self.home, 300, env)
+            except RuntimeError as exc:
+                # Do not retry timeouts, resource errors or unrelated failures.
+                if "\n" not in document or not re.search(
+                        r"structured quer|query document|lex:|unexpected (?:line|newline)", str(exc), re.I):
+                    raise
+                document = "vec: " + query
+                body = _run([*cmd, "query", document, *flags], self.home, 300, env)
+            mode = "어휘 + 벡터" if "\n" in document else "벡터"
+            return f"검색 폴더 · {folder} · {mode}\n\n" + (body or "일치하는 자료가 없습니다.")
         if not (self.home / f"{name}.yml").is_file():
             task = ["collection", "add", str(folder), "--name", "evidence", "--mask", "**/*.md"]
         else:
@@ -338,14 +450,7 @@ class SharedTools:
                 "--transport", "stdio", "--enable-web-dashboard", "false", "--open-web-dashboard", "false",
                 "--enable-gui-log-window", "false", "--log-level", "ERROR"]
         with _process(cmd, self.home, 300, {"SERENA_HOME": str(home)}, interactive=True) as proc:
-            _rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                         "clientInfo": {"name": "local-model-center", "version": "1.0"}})
-            _rpc(proc, None, "notifications/initialized", {})
-            result = _rpc(proc, 2, "tools/call", {"name": "find_symbol", "arguments": {
-                "name_path_pattern": symbol, "include_body": False, "max_answer_chars": 32000}})
-        body = _clean("\n".join(item["text"] for item in result.get("content", []) if item.get("type") == "text"))
-        if result.get("isError") or not body:
-            raise RuntimeError(body or "Serena에서 결과를 가져오지 못했습니다.")
+            body = _serena_query(proc, folder, symbol)
         return f"프로젝트 · {folder}\n심볼 · {symbol}\n\n{body}"
 
     def _bench(self, args):

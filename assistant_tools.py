@@ -1,12 +1,9 @@
 """Evidence gathering for Model Desk. Only explicit research text may leave the PC."""
 from __future__ import annotations
 
-import csv
-from decimal import Decimal, localcontext, ROUND_HALF_UP
 import heapq
 from html.parser import HTMLParser
 import http.client
-import io
 import json
 from pathlib import Path
 import re
@@ -19,8 +16,7 @@ _SERVICES = {
     "en": "https://en.wikipedia.org/w/api.php",
     "ddg": "https://html.duckduckgo.com/html/",
 }
-_NUMBER = re.compile(r"[+-]?(?:(?:0|[1-9]\d*)(?:\.\d+)?|[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|\.\d+)\Z", re.ASCII)
-_IDENTIFIER = re.compile(r"(?:번호|코드|전화|우편|일자|날짜|연도|아이디|식별자|\bid|_id|\bcode|\byear|\bdate)$", re.I)
+
 
 
 def _check(cancel):
@@ -172,64 +168,52 @@ def _excerpts(body, question, cancel):
                      + body[start:start+540].strip() for start in offsets)
 
 
-def _fmt(number):
-    if not number:
-        return "0"
-    return format(number.normalize(), "f")
+def _table(title, body, question, cancel, plan=None):
+    """Only validated conditions may produce aggregate evidence."""
+    from table_engine import query
 
-
-def _table(title, body, question, cancel):
-    """Exact totals over all records; reject mixed units, malformed and partial columns."""
-    header = body[:8192].partition("\n")[0].lstrip("\ufeff")
     suffix = Path(title).suffix.casefold()
-    if suffix not in {".csv", ".tsv"} and not ("\t" in header or ("," in header and "\n" in body)):
+    sample = body[:8192].lstrip("\ufeff")
+    if suffix not in {".csv", ".tsv"} and not ("\t" in sample or ("," in sample and "\n" in sample)):
         return ""
-    delim = "\t" if suffix == ".tsv" or suffix != ".csv" and "\t" in header else ","
-    try:
-        records = csv.reader(io.StringIO(body.lstrip("\ufeff"), newline=""), delimiter=delim, strict=True)
-        fields = next(records, [])
-        if not fields or len(fields) > 128:
-            return "표 계산을 생략했습니다. 머리글과 열 수(최대 128개)를 확인하세요." if suffix in {".csv", ".tsv"} else ""
-        valid = [bool(f.strip()) and not _IDENTIFIER.search(f.strip()) for f in fields]
-        counts = [0] * len(fields)
-        totals = [Decimal(0)] * len(fields)
-        low, high = [None] * len(fields), [None] * len(fields)
-        rows = 0
-        with localcontext() as ctx:
-            ctx.prec = 96
-            for row in records:
-                if not row:
-                    continue
-                rows += 1
-                if rows % 1024 == 0:
+    delim = "\t" if suffix == ".tsv" or suffix != ".csv" and "\t" in sample.partition("\n")[0] else ","
+    result = query(body, question, delimiter=delim, plan=plan, cancel=cancel)
+    if result["status"] != "ok" and suffix not in {".csv", ".tsv"} and delim not in sample.partition("\n")[0]:
+        return ""
+    summary = result["summary"]
+    # Preserve source spelling, leading zeros and corrections, not just normalized key/value pairs.
+    if result.get("evidence") and result["status"] == "ok":
+        import csv
+        import io
+        chosen = {item["line"] for item in result["evidence"]}
+        keys = result.get("plan", {}).get("keys")
+        key_values = set(keys[1]) if keys else set()
+        stream = io.StringIO(body, newline="")
+        reader = csv.reader(stream, delimiter=delim)
+        lines, column = [], None
+        try:
+            for index in range(150002):
+                if index % 256 == 0:
                     _check(cancel)
-                if len(row) != len(fields):
-                    raise csv.Error("uneven rows")
-                for i, cell in enumerate(row):
-                    if not valid[i] or not (value := cell.strip()):
-                        continue
-                    if len(value) > 42 or not _NUMBER.fullmatch(value):
-                        valid[i] = False
-                        continue
-                    num = Decimal(value.replace(",", ""))
-                    totals[i] += num
-                    counts[i] += 1
-                    low[i] = min(low[i], num) if low[i] is not None else num
-                    high[i] = max(high[i], num) if high[i] is not None else num
-            columns = [i for i, good in enumerate(valid) if good and counts[i]]
-            if not columns:
-                return "일관된 숫자 열이 없어 계산을 생략했습니다." if suffix in {".csv", ".tsv"} else ""
-            columns.sort(key=lambda i: fields[i].strip().casefold() not in question.casefold())
-            lines = [f"표 전체 {rows}행 기준 · 조건 미적용 · 공란 제외 · 평균은 소수점 여섯 자리까지 반올림"]
-            for i in columns[:10]:
-                avg = (totals[i] / counts[i]).quantize(Decimal(".000001"), rounding=ROUND_HALF_UP)
-                lines.append(f"{_plain(fields[i], 80)}({i+1}열) · {counts[i]}개 · 합계 {_fmt(totals[i])} · "
-                             f"평균 {_fmt(avg)} · 최솟값 {_fmt(low[i])} · 최댓값 {_fmt(high[i])}")
-            if len(columns) > 10:
-                lines.append(f"숫자 열 {len(columns)}개 중 질문과 가까운 10개만 표시했습니다.")
-            return "\n".join(lines)
-    except csv.Error:
-        return "표 계산을 생략했습니다. 따옴표, 열 수, 셀 길이를 확인하세요." if suffix in {".csv", ".tsv"} else ""
+                start, offset = reader.line_num + 1, stream.tell()
+                row = next(reader, None)
+                if row is None:
+                    break
+                if keys and column is None and keys[0] in row:
+                    column = row.index(keys[0])
+                    continue
+                matched = column is not None and column < len(row) and row[column].strip() in key_values
+                if start in chosen or matched:
+                    raw = body[offset:min(stream.tell(),offset+240)].rstrip("\r\n")
+                    lines.append((start,raw))
+                    if len(lines)>24:
+                        lines = lines[:12]+lines[-12:]
+        except csv.Error:
+            lines = []
+        if lines:
+            head,_,extra = summary.partition("\n원문 ")
+            summary = head + "\n" + "\n".join(f"원문 {n}행 · {raw}" for n,raw in lines)
+    return summary
 
 
 class AutoTools:
@@ -306,7 +290,8 @@ class AutoTools:
                 title, body = _plain(item["title"], 180), item["body"]
                 if not body.strip():
                     continue
-                table = _table(title, body, question, cancel)
+                plan = options.get("table_plan") if len(sources) == 1 else None
+                table = _table(title, body, question, cancel, plan)
                 if table:
                     step(f"{title} · " + table.splitlines()[0])
                 evidence.append((title, (table + "\n" if table else "") + _excerpts(body, question, cancel), None))

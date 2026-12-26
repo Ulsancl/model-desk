@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 import hashlib
+from itertools import chain
 import json
 import platform
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.request import urlopen
 
 from shared_tools import _kill, _native, _process
 from workflows import check_cancel
+from multimodal import checked_wav, SpeechBuffer
 
 PACKAGES = {
     'mem0': ('mem0ai==2.2.1', 'fastembed==0.10.0'),
@@ -60,8 +62,7 @@ def preferences(previous, updates):
     return values
 
 
-def _weights(root, name, cancel):
-    root.mkdir(parents=True, exist_ok=True)
+def _weights(root, name, cancel, *, offline=False):
     path = root / name
     base, size, expected = _DOWNLOADS[name]
     if path.is_file() and path.stat().st_size == size:
@@ -72,6 +73,9 @@ def _weights(root, name, cancel):
                 digest.update(block)
         if digest.hexdigest() == expected:
             return str(path)
+    if offline:
+        raise ValueError('로컬 Piper 음성 모델이 준비되지 않았습니다. 환경설정에서 모델을 선택하세요.')
+    root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     with tempfile.TemporaryDirectory(dir=root) as folder:
         temp = Path(folder)/name
@@ -88,13 +92,49 @@ def _weights(root, name, cancel):
     return str(path)
 
 
+def _timecode(ms):
+    minutes, rem = divmod(ms, 60000)
+    seconds, millis = divmod(rem, 1000)
+    return f'{minutes:02}:{seconds:02}.{millis:03}'
+
+
+def transcript(raw):
+    """Accept plain output from earlier workers, validate new frames before displaying them."""
+    if not raw.startswith('WHISPER1'):
+        return dict(text=raw)
+    error = '받아쓰기 구간이 잘렸거나 올바르지 않습니다. 다시 시도하세요.'
+    try:
+        marker, body = raw.split('\n', 1)
+        packet = json.loads(body)
+    except (ValueError, RecursionError):
+        raise ValueError(error) from None
+    if (marker != 'WHISPER1' or not isinstance(packet, dict) or type(packet.get('count')) is not int
+            or not isinstance(packet.get('segments'), list) or not packet['segments']
+            or len(packet['segments']) != packet['count']):
+        raise ValueError(error)
+    rows, previous = [], 0
+    for row in packet['segments']:
+        if not isinstance(row, dict) or row.keys() != {'start_ms', 'end_ms', 'text'}:
+            raise ValueError(error)
+        start, end, text = row['start_ms'], row['end_ms'], row['text']
+        if (type(start) is not int or type(end) is not int or not previous <= start <= end <= 1800000
+                or not isinstance(text, str) or not text.strip()):
+            raise ValueError(error)
+        rows.append(f'[{_timecode(start)}–{_timecode(end)}] {text.strip()}')
+        previous = start
+    return dict(text='\n'.join(rows), segments=packet['segments'])
+
+
 class Integrations:
-    def __init__(self, root):
+    def __init__(self, root, *, piper_offline=False):
         self.root = Path(root).resolve()
+        self.piper_offline = piper_offline
 
     def _worker(self, request, cancel=None):
         action = request['action']
-        uv = _native('uv')
+        offline = action == 'piper' and self.piper_offline
+        bundled = Path(__file__).resolve().parent / 'runtime/uv/uv.exe'
+        uv = str(bundled) if offline and bundled.is_file() else _native('uv')
         if not uv:
             raise ValueError('uv를 포함한 Windows 실행 패키지를 확인하세요.')
         self.root.mkdir(parents=True, exist_ok=True)
@@ -103,6 +143,8 @@ class Integrations:
                    FASTEMBED_CACHE_PATH=str(self.root/'fastembed'), UV_SYSTEM_CERTS='true',
                    MEM0_DIR=str(self.root/'mem0'))
         argv = [uv, 'run', '--no-config','--isolated','--no-project','--python','3.12']
+        if offline:
+            argv += ['--offline', '--no-python-downloads']
         if action == 'docling' and platform.system() == 'Linux' and platform.machine() == 'x86_64':
             # Keep CUDA out of CPU-only Linux source runs.
             for wheel, digest in (
@@ -136,10 +178,28 @@ class Integrations:
             if action == 'piper':
                 if output.stat().st_size > 20*1024**2:
                     raise ValueError('생성된 음성이 너무 깁니다. 문장을 나눠 주세요.')
-                return 'data:audio/wav;base64,'+base64.b64encode(output.read_bytes()).decode()
+                return 'data:audio/wav;base64,'+base64.b64encode(checked_wav(output.read_bytes())).decode()
             if output.stat().st_size > 8*1024**2:
                 raise ValueError('문서 변환 결과가 8 MiB를 넘습니다. 파일을 나눠 주세요.')
             return output.read_text('utf-8')
+
+    def speak_sentences(self, deltas, prefs, cancel=None):
+        """Explicit opt-in only. Yield each finished local WAV before asking for more text."""
+        buf = SpeechBuffer()
+        end = object()
+        try:
+            check_cancel(cancel)
+            for delta in chain(deltas, (end,)):
+                check_cancel(cancel)
+                sentences = buf.feed('', final=True) if delta is end else buf.feed(delta)
+                for sentence in sentences:
+                    check_cancel(cancel)
+                    packet = self.run(dict(action='piper', text=sentence), prefs, [], cancel)
+                    check_cancel(cancel)
+                    yield packet
+                check_cancel(cancel)
+        finally:
+            buf.cancel()
 
     def recall(self, query, memories, cancel=None):
         if not memories:
@@ -173,6 +233,7 @@ class Integrations:
         if action == 'whisper':
             data['model'] = (local_path(prefs['whisper'],('.bin',)) if prefs['whisper']
                              else _weights(self.root/'models','ggml-base.bin',cancel))
+            return transcript(self._worker(data, cancel))
         if action == 'piper':
             text = req['text'].strip()
             if not 1 <= len(text) <= 1500:
@@ -181,7 +242,7 @@ class Integrations:
                 model = local_path(prefs['piper'],('.onnx',))
                 local_path(model+'.json',('.json',))
             else:
-                model = _weights(self.root/'models',_VOICE,cancel)
-                _weights(self.root/'models',_VOICE+'.json',cancel)
+                model = _weights(self.root/'models',_VOICE,cancel,offline=self.piper_offline)
+                _weights(self.root/'models',_VOICE+'.json',cancel,offline=self.piper_offline)
             return dict(text='음성을 만들었습니다.',audio=self._worker(dict(data,model=model,text=text),cancel))
         return dict(text=self._worker(data,cancel))
