@@ -248,7 +248,16 @@ class AutoTools:
                 on_event({"step": text})
             _check(cancel)
 
-        if mode == "research" and isinstance(options.get("web_query"), str):
+        if options.get("provider") and options.get("web_query"):
+            from web_tools import search
+            query = options['web_query'].strip()
+            if not 1 <= len(query) <= 250:
+                raise ValueError("외부 검색어는 1~250자로 입력하세요.")
+            step("지정한 검색어로 웹 검색 중")
+            rows = search(query,options['provider'],options.get('searxng','http://127.0.0.1:8888'),cancel)
+            evidence.extend((r['title'],r['text'],r['url']) for r in rows)
+            step(f"웹 검색 근거 {len(rows)}건")
+        elif mode == "research" and isinstance(options.get("web_query"), str):
             query = options["web_query"].strip()
             if len(query) > 250 or any(ord(c) < 32 for c in query):
                 raise ValueError("외부 검색어는 250자 이내로 한 줄에 입력하세요.")

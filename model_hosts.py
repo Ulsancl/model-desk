@@ -15,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+import vision
 from streaming import check_cancel, interruptible, metrics, stream_chat
 
 _LOOPBACK = "127.0.0.1"
@@ -25,6 +26,7 @@ _DIR = {"qwen": "AtomicChat-Qwen4", "mistral": "Mistral-5-Nano-Fast",
 _QWEN = "models/Unbound-v1.3-Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-0000{}-of-00002.gguf"
 _DRAFT = "gufo/draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
 _ENGINE = "gufo/q4-8060s-1224/gufo.exe"
+_PROJECTOR = "gufo/vision/mmproj-Qwen4-35B-A3B-BF16.gguf"
 _FILES = {
     "qwen": (_ENGINE, _QWEN.format(1), _QWEN.format(2), _DRAFT),
     "mistral": (
@@ -117,9 +119,14 @@ def _probe(model: str, cancel=None) -> dict:
             data = _request(model, "/v1/models", **options)
         except _Loading:
             return {"ready": False}
-        if isinstance(data, dict) and isinstance(data.get("data"), list) and any(
-                isinstance(m, dict) and m.get("id") == _ALIAS[model] for m in data["data"]):
-            return {"ready": True}
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            for item in data["data"]:
+                if isinstance(item, dict) and item.get("id") == _ALIAS[model]:
+                    arch = item.get("architecture")
+                    modalities = (arch if isinstance(arch, dict) else item).get("input_modalities")
+                    if isinstance(modalities, list) and modalities:
+                        return {"ready": True, "vision": "image" in modalities}
+                    return {"ready": True}
     raise RuntimeError(f"{_PORT[model]} 포트에서 다른 서비스가 응답했습니다.")
 
 
@@ -158,9 +165,9 @@ def _launch(model: str, folder: Path) -> subprocess.Popen:
                 "--repeat-penalty", "1", "--cache-ram-bytes", "0", "--cache-ram-reserve-bytes",
                 "6442450944", "--cache-disk", folder / "gufo/continuation-cache-q4-8060s-v1",
                 "--cache-disk-bytes", "17179869184"]
-        vision = folder / "gufo/vision/mmproj-Qwen4-35B-A3B-BF16.gguf"
-        if vision.is_file():
-            args.extend(["--mmproj", vision])
+        projector = folder / _PROJECTOR
+        if projector.is_file():
+            args.extend(["--mmproj", projector])
         log = folder / "gufo/state/center-launch.log"
     log.parent.mkdir(exist_ok=True, parents=True)
     with log.open("wb") as output:
@@ -173,6 +180,20 @@ class _Child:
     process: subprocess.Popen
     folder: Path
     ready_once: bool = False
+
+
+def _image_mode(model, info, child):
+    if model == "qwen":
+        if info.get("vision") is False or (child and not (child.folder / _PROJECTOR).is_file()):
+            raise RuntimeError("Qwen4 이미지 프로젝터(mmproj)를 설치하고 모델을 다시 시작하세요.")
+        return "fast"
+    # M5 web.py handles both modes at the same Chat Completions endpoint.
+    # Only the fallback needs a switch to the separate Vulkan engine.
+    if info.get("nativeVision") is True:
+        return "fast"
+    if info.get("vision") is True:
+        return "vision"
+    raise RuntimeError("미스트랄 이미지 프로젝터(mmproj)와 비전 엔진 설치를 확인하세요.")
 
 
 class Hosts:
@@ -290,6 +311,7 @@ class Hosts:
             raise ValueError("추론 강도와 출력 토큰 수를 확인하세요.")
         payload = dict(model=_ALIAS[model], messages=messages, stream=False,
                        reasoning_effort=effort, **_SAMPLING[model])
+        visual = vision.has_image(model, messages)
         if max_tokens:
             payload["max_tokens"] = max_tokens
         if not native:
@@ -303,22 +325,37 @@ class Hosts:
             info = _probe(model, cancel)
             if info.get("ready") is not True:
                 raise RuntimeError(info.get("error") or "엔진이 아직 준비되지 않았습니다.")
+            mode = _image_mode(model, info, self._child(model)) if visual else "fast"
+            if visual:
+                # Do not capture an image turn in Gufo's continuation cache.
+                payload["cache_prompt"] = False
+                if mode == "fast":
+                    payload.update(cache_capture=False, cache_persist=False)
+            headers = {}
+            if model == "mistral":
+                headers = {"X-Nano-Local": "1", "X-Nano-Mode": mode}
             if on_event is not None or cancel is not None:
                 # M5's web proxy uses these flags to propagate client disconnects
                 # even while Gufo is still preparing the prompt.
-                headers = {}
                 if model == "mistral":
-                    headers = {"X-Nano-Local": "1", "X-Nano-Mode": "fast",
-                               "X-M5-Cancel-Stream": "1"}
+                    headers["X-M5-Cancel-Stream"] = "1"
                     # Only the M5 Code alias activates its short-prompt
                     # disconnect monitor. It always forces HIGH and no cap.
-                    if (effort == "high" and not max_tokens and info.get("codeReady")
+                    if (not visual and effort == "high" and not max_tokens and info.get("codeReady")
                             and info.get("centerProfile") == "turbolong"):
                         payload["model"] = "m5-code-high"
                 payload["return_progress"] = True
                 return stream_chat(_PORT[model], payload, on_event=on_event, cancel=cancel,
                                    headers=headers)
-            data = _request(model, "/v1/chat/completions", payload, timeout=21600)
+            if visual:
+                try:
+                    data = _request(model, "/v1/chat/completions", payload, timeout=21600,
+                                    headers=headers)
+                except RuntimeError:
+                    # Upstream HTTP errors may quote the image URL.
+                    raise RuntimeError("이미지 처리 실패. 형식과 비전 엔진 설치를 확인하세요.") from None
+            else:
+                data = _request(model, "/v1/chat/completions", payload, timeout=21600)
             try:
                 choice = data["choices"][0]
                 text = choice["message"]["content"]

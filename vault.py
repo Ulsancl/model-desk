@@ -37,6 +37,8 @@ class Vault:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE IF NOT EXISTS memories(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL UNIQUE, updated INTEGER);
                 CREATE TABLE IF NOT EXISTS materials(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, kind TEXT, body TEXT, created INTEGER);
                 CREATE TABLE IF NOT EXISTS threads(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, updated INTEGER);
@@ -50,7 +52,7 @@ class Vault:
             # together. Older turns keep NULL for previously unrecorded data.
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(turns)')}
-            for name, kind in {**_PERFORMANCE, 'details': 'TEXT', 'first_visible': 'REAL'}.items():
+            for name, kind in {**_PERFORMANCE, 'details': 'TEXT', 'first_visible': 'REAL', 'copied': 'INTEGER DEFAULT 0'}.items():
                 if name not in columns:
                     db.execute(f'ALTER TABLE turns ADD COLUMN {name} {kind}')
 
@@ -73,6 +75,42 @@ class Vault:
     def configure(self, settings):
         with self.connection() as db:
             db.execute('INSERT OR REPLACE INTO settings VALUES (1,?)', (json.dumps(settings),))
+
+    def prefs(self, defaults, updates=None):
+        with self.connection() as db:
+            if updates is not None:
+                db.execute('INSERT OR REPLACE INTO settings VALUES (2,?)', (json.dumps(updates),))
+            row = db.execute('SELECT value FROM settings WHERE id=2').fetchone()
+            return {**defaults, **(json.loads(row[0]) if row else {})}
+
+    def memories(self):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute('SELECT id,text FROM memories ORDER BY updated DESC,id DESC')]
+
+    def save_memory(self, text, pk=None):
+        from projects import _SECRET
+        if (not isinstance(text,str) or not 1 <= len(text.strip()) <= 1000 or
+                _SECRET.search(text) or '\x00' in text):
+            raise ValueError('인증 정보 없이 공통 기억을 1~1,000자로 입력하세요.')
+        args = (text.strip(),time.time_ns())
+        try:
+            with self.connection() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if pk:
+                    if not db.execute('UPDATE memories SET text=?, updated=? WHERE id=?',(*args,int(pk))).rowcount:
+                        raise ValueError('기억을 찾을 수 없습니다.')
+                else:
+                    if db.execute('SELECT count(*) FROM memories').fetchone()[0]>=100:
+                        raise ValueError('공통 기억을 최대 100개까지 보관할 수 있습니다.')
+                    pk = db.execute('INSERT INTO memories(text,updated) VALUES(?,?)',args).lastrowid
+            return {'id':int(pk)}
+        except sqlite3.IntegrityError:
+            raise ValueError('같은 내용이 이미 저장되어 있습니다.') from None
+
+    def forget(self, pk):
+        with self.connection() as db:
+            if not db.execute('DELETE FROM memories WHERE id=?',(int(pk),)).rowcount:
+                raise ValueError('기억을 찾을 수 없습니다.')
 
     def save(self, title, body, kind='note'):
         if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
@@ -114,11 +152,11 @@ class Vault:
             stats = [dict(i) for i in db.execute("""
                 SELECT model, count(*) n, sum(completion) tokens, avg(seconds) seconds,
                 sum(completion)/sum(CASE WHEN completion IS NOT NULL THEN seconds END) AS rate
-                FROM turns GROUP BY model""")]
+                FROM turns WHERE copied=0 GROUP BY model""")]
             logs = [dict(i) for i in db.execute("""
                 SELECT id,model,thread,seconds,prompt,completion,created,
                        cached_tokens,draft_tokens,accepted_tokens,decode_rate,first_visible
-                FROM turns ORDER BY id DESC LIMIT 100""")]
+                FROM turns WHERE copied=0 ORDER BY id DESC LIMIT 100""")]
         return dict(materials=self.list_materials(), threads=threads, stats=stats, logs=logs)
 
     def history(self, thread):
@@ -130,11 +168,22 @@ class Vault:
             return [dict(t, sources=json.loads(t['sources']), details=json.loads(t['details'] or '{}')) for t in db.execute(
                 'SELECT * FROM turns WHERE thread=? ORDER BY id', (int(thread),))]
 
-    def commit_turn(self, thread, model, question, sources, reply, seconds, details=None, first_visible=None):
+    def commit_turn(self, thread, model, question, sources, reply, seconds, details=None, first_visible=None, *, branch=0):
         now = time.time_ns() // 1000000
         metrics = checked_metrics(reply)
         with self.connection() as db:
-            if not thread:
+            if branch:
+                # Fork atomically only after the new answer succeeded. Prefix turns
+                # belong to the new thread and are excluded from performance totals.
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute('SELECT 1 FROM turns WHERE id=? AND thread=?',(branch,thread)).fetchone():
+                    raise ValueError('분기할 질문을 찾을 수 없습니다.')
+                old, title = thread, '분기 · '+' '.join(question.split())[:45]
+                thread = db.execute('INSERT INTO threads(title,updated) VALUES (?,?)',(title,now)).lastrowid
+                cols = 'model,question,sources,answer,seconds,prompt,completion,created,cached_tokens,draft_tokens,accepted_tokens,decode_rate,details,first_visible'
+                db.execute(f'INSERT INTO turns(thread,copied,{cols}) SELECT ?,1,{cols} FROM turns WHERE thread=? AND id<? ORDER BY id',
+                           (thread,old,branch))
+            elif not thread:
                 title = re.sub(r'\s+', ' ', question).strip()[:50]
                 thread = db.execute('INSERT INTO threads(title,updated) VALUES (?,?)', (title, now)).lastrowid
             else:

@@ -102,10 +102,12 @@ def check(page, fixture, port):
     click('mode','research')
     page.fill('#web-query','검색 테스트')
     page.fill('#question','서로 다른 자료 비교')
-    with patch('assistant_tools._wiki',return_value=[('위키백과','원문','https://example.org/한글')]) as wiki:
+    page.select_option('#web-provider','wiki')
+    with patch('web_tools.search',return_value=[dict(title='위키백과',text='원문',url='https://example.org/한글')]) as wiki:
         click('send')
         page.wait_for_selector('.evidence a',state='attached')
-        wiki.assert_called_once_with('검색 테스트')
+        wiki.assert_called_once()
+        assert wiki.call_args.args[:2]==('검색 테스트','wiki')
     assert page.locator('.answer').count()==3
     for w in [1440,1070,800,390,360,320]:
         page.set_viewport_size({'width':w,'height':850})

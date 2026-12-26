@@ -16,7 +16,7 @@ from installer.system_info import GIB
 
 HERE = Path(__file__).resolve().parent
 VERSIONS = json.loads((HERE/'versions.json').read_text('utf-8'))
-TITLES = {'desk':'Model Desk 2.0', 'qwen':'Qwen4 · 35B', 'mistral':'Mistral 5 Nano · 95B',
+TITLES = {'desk':'Model Desk '+system_info.DESK_SERIES, 'qwen':'Qwen4 · 35B', 'mistral':'Mistral 5 Nano · 95B',
           'glimmer':'Glimmer 1.5 · 30B'}
 FOLDERS = dict(desk='desk',qwen='atomic',mistral='fast',glimmer='glimmer')
 # Unpacked release sizes rounded up, in MiB. Also allow for cluster rounding and extraction.

@@ -1,10 +1,12 @@
 # Model Desk 통합 설치 프로그램
 
-[Windows 11 x64용 설치 파일](https://github.com/Ulsancl/model-desk/releases/download/v2.0.0/ModelDesk-Setup-windows-x64.exe)을 실행하고 **모두 설치**를 누르면 Model Desk 2.0과 세 모델이 현재 Windows 계정에 설치된다. 최초 설치에는 인터넷 연결이 필요하다. 일부만 설치하려면 모델 이름 옆 체크를 해제한다. 나중에 같은 설치 파일로 원하는 모델만 추가할 수 있다.
+[Windows 11 x64용 설치 파일](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-Setup-windows-x64.exe)을 실행하고 **모두 설치**를 누르면 Model Desk 2.1과 세 모델이 현재 Windows 계정에 설치된다. 최초 설치에는 인터넷 연결이 필요하다. 일부만 설치하려면 모델 이름 옆 체크를 해제한다. 나중에 같은 설치 파일로 원하는 모델만 추가할 수 있다.
+
+**2.0을 사용하고 있다면** 기존 센터를 먼저 종료한다. 모델 3개를 이미 설치했을 때는 각 모델의 체크를 해제하고 **Model Desk만 설치**를 선택한다. 새 버전은 2.1.0 폴더에 따로 설치된다. 이전 바로가기가 남아 있는 경우 **Model Desk 2.1** 및 **Model Desk Terminal 2.1**을 사용한다.
 
 ![모델 3개가 선택된 설치 화면 예시](../docs/installer.png)
 
-*화면의 PC 사양, 경로와 여유 공간은 예시다. 항목별 최대 용량에는 공용 파일이 포함된다. 실제 다운로드 예정 용량은 중복분과 이미 저장한 파일을 제외해 계산한다.*
+*2.0 설치 화면 예시다. PC 사양, 경로와 여유 공간은 예시다. 항목별 최대 용량에는 공용 파일이 포함된다. 실제 다운로드 예정 용량은 중복분과 이미 저장한 파일을 제외해 계산한다.*
 
 ## 새 기기 준비
 
@@ -15,7 +17,7 @@
 
 ## 설치 파일 확인
 
-설치 EXE는 코드 서명이 없어 SmartScreen이 경고할 수 있다. [같은 릴리스의 SHA-256 파일](https://github.com/Ulsancl/model-desk/releases/download/v2.0.0/ModelDesk-Setup-windows-x64.exe.sha256)도 같은 폴더에 받은 뒤 그 폴더에서 PowerShell로 확인할 수 있다.
+설치 EXE는 코드 서명이 없어 SmartScreen이 경고할 수 있다. [같은 릴리스의 SHA-256 파일](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-Setup-windows-x64.exe.sha256)도 같은 폴더에 받은 뒤 그 폴더에서 PowerShell로 확인할 수 있다.
 
 ```powershell
 $file = 'ModelDesk-Setup-windows-x64.exe'
@@ -29,7 +31,7 @@ $expected = ((Get-Content "$file.sha256" -Raw) -split '\s+')[0]
 
 | 구성 | 기본 위치 |
 |---|---|
-| 제어센터 | `%LOCALAPPDATA%\Programs\ModelDesk\2.0.0` 안의 `Start.cmd`와 `Terminal.cmd` |
+| 제어센터 | `%LOCALAPPDATA%\Programs\ModelDesk\2.1.0` 안의 `Start.cmd`와 `Terminal.cmd` |
 | Qwen4 35B | `%LOCALAPPDATA%\AtomicChat-Qwen4` |
 | Mistral 5 Nano 95B | 문서 폴더의 `ChatGPT\로컬 모델` 아래 `Mistral-5-Nano-Fast`와 `Mistral-5-Nano-95B-Uncensored` |
 | Glimmer 1.5 Turbo 30B | 문서 폴더의 `ChatGPT\로컬 모델\Glimmer-1.5-Turbo` |
@@ -43,7 +45,7 @@ $expected = ((Get-Content "$file.sha256" -Raw) -split '\s+')[0]
 
 ## 공급 파일과 빌드
 
-[versions.json](versions.json)에 세 모델의 소스 커밋, 파일 트리 해시, 제어센터 ZIP과 AMD 장치 데이터 해시를 고정했다. [Qwen4](https://github.com/Ulsancl/qwen4-local-setup), [Mistral](https://github.com/Ulsancl/mistral-5-nano-setup), [Glimmer](https://github.com/Ulsancl/glimmer-1.5-setup)의 실행기와 릴리스 목록을 설치 프로그램에 넣고 대용량 파일은 설치 시 각 저장소의 v1.0.0 릴리스에서 받는다. 제어센터는 model-desk v2.0.0 ZIP을 사용한다.
+[versions.json](versions.json)에 세 모델의 소스 커밋, 파일 트리 해시, 제어센터 ZIP과 AMD 장치 데이터 해시를 고정했다. [Qwen4](https://github.com/Ulsancl/qwen4-local-setup), [Mistral](https://github.com/Ulsancl/mistral-5-nano-setup), [Glimmer](https://github.com/Ulsancl/glimmer-1.5-setup)의 실행기와 릴리스 목록을 설치 프로그램에 넣고 대용량 파일은 설치 시 각 저장소의 v1.0.0 릴리스에서 받는다. 제어센터는 model-desk v2.1.0 ZIP을 사용한다.
 
 Glimmer의 기존 개발 PC 전용 경로를 로컬 설치 경로로 바꾸고 [AMD ROCm 10.1.0 장치 패키지](https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-device-gfx1151/)에서 gfx1151용 BLAS 데이터만 추출한다. Mistral의 Python 모듈 경로를 보완하고 누락된 Visual C++ 라이브러리는 검증한 런타임에서 가져온다. Mistral만 선택해도 공용 파일을 얻기 위해 Qwen4의 엔진 ZIP을 받는다. 선택하지 않은 모델의 가중치는 받지 않는다.
 
@@ -51,13 +53,16 @@ Windows x64용 Python 3.12와 Tcl/Tk를 준비하고 저장소 최상위에서 �
 
 ```powershell
 python -m pip install pyinstaller==6.16.0
+python installer/package_desk.py
 python installer/build.py --prepare-only
 $env:MODELDESK_SETUP_SOURCES = 'build/payload'
 $env:MODELDESK_TEST_UI = '1'
 python -m unittest discover -s tests -p "test_installer*.py"
-python tests/check_installation.py
+python tests/check_installation.py --desk-archive dist/ModelDesk-windows-x64.zip
 python installer/build.py
 Start-Process .\dist\ModelDesk-Setup-windows-x64.exe -ArgumentList '--self-test' -Wait -PassThru
 ```
+
+`package_desk.py`는 v2.0.0의 검증된 실행 환경과 고정한 터미널 패키지 두 개에 현재 소스를 더해 ZIP을 생성한다. 배포용 ZIP은 Linux에서 빌드한다. 소스를 바꿔 새 릴리스를 준비할 때는 빌드한 ZIP의 SHA-256과 크기, 배포할 태그를 `versions.json`에 반영한 다음 EXE를 빌드한다.
 
 통합 테스트는 임시 폴더에 실제 배포 런타임과 작은 GGUF 대체 파일을 사용한다. Windows Server 테스트 환경에서는 Windows 11 버전 검사를 생략한다. 설치 후 제어센터 구동, 모델 경로 인식, 재설치를 확인한다. EXE의 `--self-test`는 설치 화면을 열고 다운로드 전에 종료한다. 실제 140GB 전체 다운로드와 Radeon 8060S에서의 추론은 별도 실기 검증이 필요하다.

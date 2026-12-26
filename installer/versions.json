@@ -1,10 +1,10 @@
 {
   "desk": {
     "repo": "model-desk",
-    "tag": "v2.0.0",
+    "tag": "v2.1.0",
     "asset": "ModelDesk-windows-x64.zip",
-    "size": 69988369,
-    "sha256": "216c5e1cf1b4504d57d0d5e3c33c419ac84ceec71dd2acabd42de4c7d70679fe"
+    "size": 72142434,
+    "sha256": "6a43cdc382a9c5899e7048088995c3971ae92abc526d8b4ea739247a963a778b"
   },
   "glimmer": {
     "repo": "glimmer-1.5-setup",

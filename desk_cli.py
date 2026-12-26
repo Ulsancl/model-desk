@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import os
+from pathlib import Path
 import http.client
 import json
 import re
@@ -20,8 +23,19 @@ HELP = """질문을 입력하면 웹과 같은 대화 기록에 저장됩니다.
   /attach [자료 번호들|clear]        공유 자료함 보기, 선택 또는 해제
   /project [절대 경로|off]           작업 폴더 보기, 연결 또는 해제
   /memory [메모|clear]               프로젝트 메모 조회, 교체 또는 삭제
-  /web [--general] 검색어            다음 질문에 한 번만 위키백과 검색 사용
-  /web off                          검색 취소 (--general은 DuckDuckGo도 사용)
+  /remember [내용] · /forget 번호     공통 기억 목록, 추가, 삭제
+  /recall on|off|mem0                기억 사용, 중단, Mem0로 관련 기억 선택
+  /web 검색어 · /web off             다음 질문에만 검색, 취소
+  /web --searxng|--wiki|--duckduckgo 검색어
+  /image PNG또는JPEG경로 · /image off 다음 한 번만 이미지 첨부, 해제
+  @경로 또는 @"공백 포함 경로"        연결한 프로젝트 파일을 질문에 첨부
+  /files [검색어] · /context          파일 목록, 문맥 사용량과 질문 번호
+  /branch 질문번호 수정한질문          원본 대화를 보존하고 해당 질문부터 분기
+  /compact                           다음 질문에서 이전 문맥 요약
+  /docling 문서경로 · /whisper 음성경로   문서·음성 변환 후 자료 첨부 선택
+  /piper 읽을문장 · /mem0 검색어       한국어 음성 듣기, 공통 기억 검색
+  /crawl4ai URL · /playwright URL    공개 웹페이지 본문 또는 접근성 정보 읽기
+  /searxng 검색어                     로컬 SearXNG로 즉시 검색
   /qmd [off]    /serena [off]        다음 한 번만 색인 또는 프로젝트 심볼 조회
   /review [ID]   /apply [ID]   /undo [ID]   수정안 검토, 적용, 복원
   /test syntax|unittest|pytest|node  승인 후 프로젝트 검사
@@ -44,6 +58,46 @@ def approve(action):
         raise ValueError("이 작업은 터미널에 직접 입력한 승인만 허용합니다.")
     say(action)
     return input("진행하려면 승인 또는 yes 입력 > ").strip().lower() in ("승인", "yes")
+
+
+def reader(desk):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return input
+    folder = Path(__file__).resolve().parent/'runtime'/'terminal'
+    if folder.is_dir():
+        sys.path.insert(0,str(folder))
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+    except ImportError:
+        return input
+    commands = sorted(set(re.findall(r"(?<!\S)/[a-z0-9]+", HELP)))
+
+    class Suggestions(Completer):
+        def get_completions(self, document, complete_event):
+            left = document.text_before_cursor
+            if left.startswith('/') and ' ' not in left:
+                for cmd in commands:
+                    if cmd.startswith(left):
+                        yield Completion(cmd+' ', start_position=-len(left))
+            elif desk.project and (token := re.search(r'(?:^|\s)@([^\s@]*)$',left)):
+                term = token[1].casefold()
+                for path in desk.paths:
+                    if term in path.casefold():
+                        yield Completion(file_tag(path)+' ', start_position=-1-len(token[1]))
+
+    # In-memory history only. Re-fetch the file list after changing projects.
+    session = PromptSession(completer=Suggestions(),complete_while_typing=True)
+    return session.prompt
+
+
+def file_tag(path):
+    return '@"'+path+'"' if ' ' in path else '@'+path
+
+
+def mentions(question, paths):
+    tagged = [a or b for a,b in re.findall(r'(?:^|\s)@(?:"([^"]+)"|([^\s"]+))',question)]
+    return list(dict.fromkeys(p for p in tagged if p in paths))
 
 
 class Client:
@@ -93,6 +147,7 @@ class Terminal:
         self.refresh()
         self.model = next((k for k in MODELS if self.state["models"][k]["online"]), "qwen")
         self.project = ""
+        self.paths = []
         self.limit = None
         self.new()
         self.set_mode("chat")
@@ -100,7 +155,7 @@ class Terminal:
     def refresh(self):
         self.state = self.api("state")
         if "profiles" not in self.state:
-            raise RuntimeError("Model Desk 2.0 제어센터를 실행하세요.")
+            raise RuntimeError("Model Desk 2.1 제어센터를 실행하세요.")
 
     @property
     def profile(self):
@@ -108,12 +163,15 @@ class Terminal:
 
     def new(self):
         self.thread = 0
+        self.compact = False
+        self.image = ""
         self.ids = []
         self.record = ""
         self.clear_tools()
 
     def clear_tools(self):
         self.web = ""
+        self.provider = ""
         self.general = self.qmd = self.serena = False
 
     def set_mode(self, mode):
@@ -130,6 +188,11 @@ class Terminal:
         say(f"{MODELS[self.model]} · {self.mode} · {self.effort} · 최대 출력 {cap or '엔진 기본'}")
         say(f"temperature {p['temperature']} · top_p {p['top_p']} · top_k {p['top_k']} · min_p {p['min_p']}")
         say(f"대화 {self.thread or '새 대화'} · 프로젝트 {self.project or '없음'} · 첨부 {self.ids or '없음'}")
+        prefs = self.state.get("prefs", {})
+        if prefs:
+            say("공통 기억 " + (str(len(self.state["memories"]))+"개" if prefs["memory"] else "사용 안 함"))
+        if self.image:
+            say("다음 질문에 이미지 한 장 첨부")
         if self.web:
             say("다음 외부 검색어 · " + self.web)
         if self.qmd or self.serena:
@@ -204,6 +267,12 @@ class Terminal:
         self.thread = number
         self.model = last["model"]
         self.project = details.get("project", "")
+        self.paths = []
+        if self.project:
+            try:
+                self.paths = self.api("files",project=self.project)["paths"]
+            except RuntimeError:
+                say("프로젝트 파일을 불러오지 못했습니다. /project로 경로를 확인하세요.")
         available = {item["id"] for item in self.state["materials"]}
         self.ids = list(dict.fromkeys(src["id"] for src in last["sources"] if src["id"] in available))
         self.set_mode(details.get("mode", "chat"))
@@ -218,19 +287,34 @@ class Terminal:
         if self.record:
             say("/review " + self.record)
 
-    def chat(self, question):
+    def chat(self, question, branch=0):
         options = {"web_query": self.web, "web_general": bool(self.web and self.general),
                    "qmd": self.qmd, "serena": self.serena}
+        if self.provider:
+            options["provider"] = self.provider
         self.clear_tools()  # One explicit search only, even on error or cancellation.
         self.refresh()
         if not self.state["models"][self.model]["online"]:
             raise ValueError(f"먼저 /model {self.model} 명령으로 모델을 시작하세요.")
         request = dict(model=self.model, question=question, thread=self.thread, ids=self.ids,
                        project=self.project, mode=self.mode, effort=self.effort, options=options)
+        if self.image:
+            request["image"] = self.image
+        if self.compact:
+            request["compact"] = True
+        if branch:
+            request["branch"] = branch
+        if self.project and "@" in question:
+            self.paths = self.api("files",project=self.project)["paths"]
+            request["files"] = mentions(question,self.paths)
+            for rel in request["files"]:
+                say("파일 첨부 · "+rel)
         if self.limit is not None:
             request["max_tokens"] = self.limit
         say(f"{MODELS[self.model]} · 생성 중 Ctrl+C로 중지")
         result = self.run("chat", **request)
+        self.image = ""
+        self.compact = False
         self.thread = result["thread"]
         last = self.api("history", thread=self.thread)["turns"][-1]
         details = last["details"]
@@ -256,6 +340,7 @@ class Terminal:
         if folder != self.project:
             self.new()
             self.project = folder
+        self.paths = self.api("files",project=folder)["paths"] if folder else []
         say("작업 폴더 · " + (self.project or "없음"))
         if self.project:
             say("코딩과 에이전트 모드에서는 이 폴더의 파일을 읽습니다.")
@@ -318,6 +403,87 @@ class Terminal:
             setattr(self, op, True)
             self.status()
 
+    def tool(self, name, arg):
+        if not arg:
+            raise ValueError("도구에 전달할 경로나 텍스트를 입력하세요.")
+        key = ("path" if name in ("docling","whisper") else "url" if name in ("playwright","crawl4ai")
+               else "text" if name=="piper" else "query")
+        if name in ("playwright","crawl4ai","searxng") and not approve("외부 조회 · "+arg):
+            return
+        say("도구 실행 중 · 처음에는 실행 환경과 모델을 받을 수 있습니다.")
+        result = self.run("tool", action=name, **{key:arg})
+        say(result["text"])
+        if name=="piper":
+            audio = base64.b64decode(result["audio"].split(",",1)[1],validate=True)
+            if os.name=="nt":
+                import winsound
+                winsound.PlaySound(audio,winsound.SND_MEMORY)
+            else:
+                import tempfile
+                with tempfile.NamedTemporaryFile(suffix=".wav",delete=False) as output:
+                    output.write(audio)
+                say("WAV 저장 · "+output.name)
+        elif name!="mem0" and approve("결과를 자료함에 저장하고 이 대화에 첨부합니다."):
+            item = self.api("save",title=name+" · "+Path(arg).name[:120],kind=name,body=result["text"])
+            self.ids = [*self.ids[:19],item["id"]]
+            say("자료 첨부 · "+str(item["id"]))
+
+    def additions(self, op, arg):
+        if op=="image":
+            if not arg or arg=="off":
+                self.image = ""
+                return say("이미지 첨부 해제")
+            if self.model=="glimmer":
+                raise ValueError("이미지는 Qwen4 또는 미스트랄에서 사용하세요.")
+            path = Path(arg.strip('"')).expanduser()
+            if (not path.is_file() or path.stat().st_size>6*1024**2 or
+                    path.suffix.lower() not in (".png",".jpeg",".jpg")):
+                raise ValueError("6 MiB 이하의 PNG 또는 JPEG 파일을 지정하세요.")
+            mime = "png" if path.suffix.lower()==".png" else "jpeg"
+            self.image = "data:image/"+mime+";base64,"+base64.b64encode(path.read_bytes()).decode()
+            say("다음 한 번만 첨부 · "+path.name)
+        elif op=="files":
+            if not self.project:
+                raise ValueError("프로젝트를 먼저 연결하세요.")
+            self.paths = self.api("files",project=self.project)["paths"]
+            for path in self.paths:
+                if arg.casefold() in path.casefold():
+                    say(file_tag(path))
+        elif op=="remember":
+            if arg:
+                self.api("memory_save",text=arg)
+            self.refresh()
+            for item in self.state["memories"]:
+                say(str(item["id"])+" · "+item["text"])
+            if not self.state["memories"]:
+                say("저장한 공통 기억이 없습니다.")
+        elif op=="forget":
+            if arg.isdecimal() and approve("공통 기억 "+arg+" 삭제"):
+                self.api("memory_delete",id=int(arg))
+                say("삭제했습니다.")
+        elif op=="recall":
+            if arg not in ("on","off","mem0"):
+                raise ValueError("/recall on|off|mem0")
+            self.api("prefs",memory=arg!="off",mem0=arg=="mem0")
+            self.refresh()
+            self.status()
+        elif op=="compact":
+            if not self.thread:
+                raise ValueError("먼저 대화를 시작하세요.")
+            self.compact = not self.compact
+            say("다음 질문에 요약합니다." if self.compact else "요약을 취소했습니다.")
+        elif op=="context":
+            info = self.api("history",thread=self.thread)
+            context = info["context"]
+            say(f"저장 문맥 {context['bytes']/1024:.1f} KiB / {context['limit']/1024**2:.0f} MiB")
+            for turn in info["turns"]:
+                say(f"{turn['id']} · {turn['model']} · {turn['question'][:80]}")
+        elif op=="branch":
+            number,_,question = arg.partition(" ")
+            if not number.isdecimal() or int(number)<1 or not question:
+                raise ValueError("/branch 질문번호 수정한질문")
+            self.chat(question,branch=int(number))
+
     def command(self, line):
         if not line.startswith("/") or line.startswith("//"):
             self.chat(line[1:] if line.startswith("//") else line)
@@ -356,18 +522,29 @@ class Terminal:
                     raise ValueError("자료 번호를 최대 20개까지 입력하세요.")
                 self.ids = ids
             say(f"선택한 자료 · {self.ids or '없음'}")
+        elif op in ("image","files","remember","forget","recall","compact","context","branch"):
+            self.additions(op,arg)
+        elif op in ("docling","whisper","piper","mem0","searxng","crawl4ai","playwright"):
+            self.tool(op,arg)
         elif op == "web":
             general = arg.startswith("--general ")
+            provider = self.state.get("prefs",{}).get("provider","auto")
+            if arg.startswith("--") and not general:
+                option,_,arg = arg.partition(" ")
+                provider = option[2:]
+                if provider not in ("wiki","duckduckgo","searxng","auto"):
+                    raise ValueError("검색 서비스를 확인하세요.")
             query = arg.removeprefix("--general ").strip()
             self.web = ""
             if query and query != "off":
                 if len(query) > 250 or query == "--general":
                     raise ValueError("외부 검색어를 1~250자로 입력하세요.")
-                provider = "위키백과와 DuckDuckGo" if general else "위키백과"
+                provider = "위키백과와 DuckDuckGo" if general else provider
                 if approve(f"다음 질문 때 {provider}로 보낼 검색어 · {query}"):
                     self.set_mode("research")
                     self.web = query
                     self.general = general
+                    self.provider = "" if general else provider
             self.status()
         elif op in ("mode", "effort", "status", "limit", "new"):
             if op == "mode":
@@ -394,7 +571,7 @@ class Terminal:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="실행 중인 Model Desk 2.0에 연결합니다.")
+    parser = argparse.ArgumentParser(description="실행 중인 Model Desk 2.1에 연결합니다.")
     parser.add_argument("--port", type=int, default=18943)
     args = parser.parse_args()
     try:
@@ -402,18 +579,19 @@ def main():
     except (ValueError, RuntimeError) as exc:
         say(exc)
         return 1
-    say("Model Desk 2.0 · 웹과 대화를 공유합니다. /help 도움말 · /quit 종료")
+    say("Model Desk 2.1 · 웹과 대화를 공유합니다. /help 도움말 · /quit 종료")
     desk.status()
+    read = reader(desk)
     while True:
         try:
-            line = input(f"\n{desk.model} · {desk.mode} > ").strip()
+            line = read(f"\n{desk.model} · {desk.mode} > ").strip()
             if line and desk.command(line) is False:
                 break
         except EOFError:
             break
         except KeyboardInterrupt:
             say("\n입력을 취소했습니다.")
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, OSError) as exc:
             say(exc)
     return 0
 

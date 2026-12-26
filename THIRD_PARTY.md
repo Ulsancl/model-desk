@@ -19,3 +19,13 @@ bf2aa77b0798ddc74520593c4a89f37deca603761eec08a792587a934f42ecb3  uv-0.14.0-py3-
 ```
 
 모델 본체와 도구별 추가 패키지는 해당 프로젝트의 사용 조건을 따른다. 각 도구의 소스와 모델 카드 링크는 README.md에 있다.
+
+## Model Desk 2.1
+
+Windows ZIP의 `runtime/terminal`에는 [prompt_toolkit 3.0.52](https://pypi.org/project/prompt-toolkit/3.0.52/)와 [wcwidth 0.2.13](https://pypi.org/project/wcwidth/0.2.13/) 및 각 배포본의 LICENSE가 포함된다. 빌드 시 확인하는 해시는 `installer/package_desk.py`에 있다.
+
+사용자가 선택하면 SearXNG 서버에 연결하거나 [Crawl4AI](https://github.com/unclecode/crawl4ai), [Playwright MCP](https://github.com/microsoft/playwright-mcp), [Docling](https://github.com/docling-project/docling), [pywhispercpp](https://github.com/absadiki/pywhispercpp), [Piper](https://github.com/OHF-Voice/piper1-gpl), [Mem0](https://github.com/mem0ai/mem0)와 종속 패키지를 별도 프로세스로 실행한다. 해당 패키지는 Windows ZIP에 포함되지 않는다.
+
+- Whisper 기본 모델은 [ggml-base.bin](https://huggingface.co/ggerganov/whisper.cpp)이다.
+- Piper 기본 모델은 [한국어 KSS medium](https://huggingface.co/rhasspy/piper-voices/blob/main/ko/ko_KR/kss/medium/MODEL_CARD)이다. 학습 데이터셋은 CC BY-NC-SA 4.0이다. 상업용으로 쓰기 전에 모델과 데이터셋 사용 조건을 확인한다.
+- Mem0의 로컬 임베딩은 [다국어 MiniLM](https://huggingface.co/Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q)을 사용한다.

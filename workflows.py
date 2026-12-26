@@ -80,6 +80,13 @@ def user_text(question, sources, extra=''):
 def history_messages(history, sources, vault):
     """Restore each still-available earlier attachment once, even after deselection."""
     messages = []
+    for index in range(len(history)-1,-1,-1):
+        note = history[index].get('details',{}).get('summary')
+        if note:
+            messages = [dict(role='user',content='이전 대화를 요약해 주세요.'),
+                        dict(role='assistant',content='[이전 대화 요약]\n'+note)]
+            history = history[index:]
+            break
     seen = {s['id'] for s in sources}
     previous = []
     for turn in reversed(history):
@@ -93,7 +100,8 @@ def history_messages(history, sources, vault):
                     pass
         previous.append((turn, restored))
     for turn, restored in reversed(previous):
-        messages.extend([dict(role='user', content=user_text(turn['question'], restored)),
+        caption = '[이전 이미지는 재전송되지 않음]\n' if turn.get('details',{}).get('image') else ''
+        messages.extend([dict(role='user', content=user_text(caption+turn['question'], restored)),
                          dict(role='assistant', content=turn['answer'])])
     return messages
 
@@ -122,7 +130,7 @@ def read_plan(text):
     return {}
 
 
-def project_context(projects, project, question, mode, messages, generate_plan, emit, cancel):
+def project_context(projects, project, question, mode, messages, generate_plan, emit, cancel, selected=()):
     """Allow a planning pass to select bounded reads. No arbitrary model tool calls."""
     tree = projects.tree(project)
     files = tree.splitlines()
@@ -144,7 +152,7 @@ def project_context(projects, project, question, mode, messages, generate_plan, 
     check_cancel(cancel)
     folded = question.casefold()
     explicit = [p for p in files if p.casefold() in folded or Path(p).name.casefold() in folded]
-    candidates = [*explicit, *plan.get('files', []), 'AGENTS.md']
+    candidates = [*selected, *explicit, *plan.get('files', []), 'AGENTS.md']
     terms = re.findall(r'(?<![\w.])[a-zA-Z_][a-zA-Z_0-9]{3,}', question)
     evidence = ['[프로젝트 파일 목록]\n'+tree]
     if plan.get('plan'):
@@ -167,9 +175,12 @@ def project_context(projects, project, question, mode, messages, generate_plan, 
         try:
             body = projects.read(project, path)
         except (OSError, ValueError, RuntimeError):
+            if path in selected:
+                raise ValueError('지정한 파일을 읽지 못했습니다. '+path)
             emit({'step': '읽기 생략 · '+path})
             continue
-        take = min(remaining, 32000)
+        # Reserve space for every explicitly attached file.
+        take = min(remaining, 32000, max(1, remaining//max(1,len(selected)-len(used))))
         used[path] = body
         excerpt = body[:take]
         remaining -= len(excerpt)

@@ -1,0 +1,187 @@
+"""Optional open-source tools. Start only on user request, never from model output."""
+from __future__ import annotations
+import base64
+import hashlib
+import json
+import platform
+from pathlib import Path
+import tempfile
+import threading
+from urllib.request import urlopen
+
+from shared_tools import _kill, _native, _process
+from workflows import check_cancel
+
+PACKAGES = {
+    'mem0': ('mem0ai==2.2.1', 'fastembed==0.10.0'),
+    'whisper': ('pywhispercpp==1.5.1', 'miniaudio==1.73'),
+    'piper': ('piper-tts==1.9.2',),
+    'docling': ('docling==2.159.2',),
+}
+ACTIONS = tuple(PACKAGES) + ('searxng', 'playwright', 'crawl4ai')
+PREFS = dict(memory=True, mem0=False, provider='auto', searxng='http://127.0.0.1:8888',
+             whisper='', piper='')
+PROVIDERS = ('auto', 'searxng', 'wiki', 'duckduckgo')
+_VOICE = 'ko_KR-kss-medium.onnx'
+_DOWNLOADS = {
+    'ggml-base.bin': ('ggerganov/whisper.cpp/resolve/main/', 147951465,
+                      '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe'),
+    _VOICE: ('rhasspy/piper-voices/resolve/main/ko/ko_KR/kss/medium/', 63221984,
+             '4c734a734ae97d708ef94f147ad920d92b625a8a195b2c045ab3064c29ee0281'),
+    _VOICE+'.json': ('rhasspy/piper-voices/resolve/main/ko/ko_KR/kss/medium/', 6222,
+                     'e48e17b31111ab49e1f2f22cd93954fb0cfdd22a5df338673ef776fd4d4d6508'),
+}
+
+
+def local_path(value, extensions, maximum=None):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('로컬 파일 경로가 필요합니다.')
+    path = Path(value.strip().strip('"'))
+    if (not path.is_absolute() or str(path).startswith(('\\\\','//')) or
+            path.suffix.lower() not in extensions or not path.is_file() or path.is_symlink()):
+        raise ValueError('지원하는 로컬 파일을 선택하세요. ' + ', '.join(sorted(extensions)))
+    if maximum and path.stat().st_size > maximum:
+        raise ValueError('100 MiB 이하의 파일을 선택하세요.')
+    return str(path)
+
+
+def preferences(previous, updates):
+    from web_tools import endpoint
+    values = {**previous, **updates}
+    if (values.keys() != PREFS.keys() or values['provider'] not in PROVIDERS or
+            any(type(values[k]) is not bool for k in ('memory','mem0'))):
+        raise ValueError('기억과 검색 설정을 확인하세요.')
+    values['searxng'] = endpoint(values['searxng'])
+    for name,ext in (('whisper','.bin'),('piper','.onnx')):
+        if name in updates and updates[name] != '':
+            values[name] = local_path(updates[name], (ext,))
+            if name == 'piper':
+                local_path(values[name]+'.json',('.json',))
+    return values
+
+
+def _weights(root, name, cancel):
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / name
+    base, size, expected = _DOWNLOADS[name]
+    if path.is_file() and path.stat().st_size == size:
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024**2), b''):
+                check_cancel(cancel)
+                digest.update(block)
+        if digest.hexdigest() == expected:
+            return str(path)
+    digest = hashlib.sha256()
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        temp = Path(folder)/name
+        with urlopen('https://huggingface.co/'+base+name, timeout=90) as stream, temp.open('xb') as out:
+            for block in iter(lambda: stream.read(1024**2), b''):
+                check_cancel(cancel)
+                if out.tell()+len(block)>size:
+                    raise ValueError('음성 모델의 크기가 다릅니다.')
+                out.write(block)
+                digest.update(block)
+        if digest.hexdigest() != expected or temp.stat().st_size != size:
+            raise ValueError('음성 모델 SHA-256 확인 실패 · '+name)
+        temp.replace(path)
+    return str(path)
+
+
+class Integrations:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+
+    def _worker(self, request, cancel=None):
+        action = request['action']
+        uv = _native('uv')
+        if not uv:
+            raise ValueError('uv를 포함한 Windows 실행 패키지를 확인하세요.')
+        self.root.mkdir(parents=True, exist_ok=True)
+        env = dict(MEM0_TELEMETRY='False', HF_HUB_DISABLE_TELEMETRY='1',
+                   DO_NOT_TRACK='1', HF_HUB_DISABLE_XET='1', UV_NO_PROGRESS='1',
+                   FASTEMBED_CACHE_PATH=str(self.root/'fastembed'), UV_SYSTEM_CERTS='true',
+                   MEM0_DIR=str(self.root/'mem0'))
+        argv = [uv, 'run', '--no-config','--isolated','--no-project','--python','3.12']
+        if action == 'docling' and platform.system() == 'Linux' and platform.machine() == 'x86_64':
+            # Keep CUDA out of CPU-only Linux source runs.
+            for wheel, digest in (
+                ('torch-2.9.1', '7417d8c565f219d3455654cb431c6d892a3eb40246055e14d645422de13b9ea1'),
+                ('torchvision-0.24.1', '48ff40694812292f1f75cddb517f9eef224a2e8388798a0aa191e27bf159fc5d')):
+                argv += ['--with', 'https://download-r2.pytorch.org/whl/cpu/'+wheel+
+                         '%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256='+digest]
+        for pkg in PACKAGES[action]:
+            argv.extend(['--with',pkg])
+        with tempfile.TemporaryDirectory(dir=self.root) as work:
+            output = Path(work)/'result'
+            argv += ['python','-I','-B','-X','utf8',str(Path(__file__).with_name('local_worker.py')),str(output)]
+            with _process(argv, work, 1200, env, interactive=True) as proc:
+                finished = threading.Event()
+                def watch():
+                    while not finished.wait(.2):
+                        if cancel and cancel.is_set():
+                            _kill(proc)
+                            break
+                threading.Thread(target=watch,daemon=True).start()
+                try:
+                    proc.stdin.write(json.dumps(request,ensure_ascii=False).encode())
+                    proc.stdin.close()
+                    while proc.stdout.read(16384):
+                        pass
+                    check_cancel(cancel)
+                finally:
+                    finished.set()
+            if not output.is_file() or output.stat().st_size < 1:
+                raise ValueError('결과가 없습니다. 입력 파일을 확인하세요.')
+            if action == 'piper':
+                if output.stat().st_size > 20*1024**2:
+                    raise ValueError('생성된 음성이 너무 깁니다. 문장을 나눠 주세요.')
+                return 'data:audio/wav;base64,'+base64.b64encode(output.read_bytes()).decode()
+            if output.stat().st_size > 8*1024**2:
+                raise ValueError('문서 변환 결과가 8 MiB를 넘습니다. 파일을 나눠 주세요.')
+            return output.read_text('utf-8')
+
+    def recall(self, query, memories, cancel=None):
+        if not memories:
+            return []
+        ids = json.loads(self._worker(dict(action='mem0',notes=memories,query=query[:1500]),cancel))
+        lookup = {n['id']:n for n in memories}
+        return [lookup[i] for i in ids if i in lookup][:8]
+
+    def run(self, req, prefs, memories, cancel=None):
+        action = req['action']
+        check_cancel(cancel)
+        if action in ('crawl4ai','playwright','searxng'):
+            import web_tools
+            if action=='searxng':
+                rows = web_tools.search(req['query'],action,prefs['searxng'],cancel)
+            else:
+                rows = [web_tools.read(req['url'],action,self.root,cancel)]
+            if not rows:
+                raise ValueError('검색 결과가 없습니다.')
+            return dict(text='\n\n'.join(f"{r['title']}\n{r['url']}\n{r['text']}" for r in rows))
+        if action == 'mem0':
+            if not memories or not req.get('query','').strip():
+                raise ValueError('먼저 공통 기억을 저장하고 검색어를 입력하세요.')
+            notes = self.recall(req['query'],memories,cancel)
+            return dict(text='\n'.join(f"#{n['id']} · {n['text']}" for n in notes))
+        data = dict(action=action)
+        if action in ('docling','whisper'):
+            exts = (('.wav','.flac','.ogg','.mp3') if action=='whisper' else
+                    ('.docx','.xlsx','.pptx','.pdf','.png','.jpg','.jpeg','.md','.txt','.csv','.html'))
+            data['path'] = local_path(req['path'],exts,100*1024**2)
+        if action == 'whisper':
+            data['model'] = (local_path(prefs['whisper'],('.bin',)) if prefs['whisper']
+                             else _weights(self.root/'models','ggml-base.bin',cancel))
+        if action == 'piper':
+            text = req['text'].strip()
+            if not 1 <= len(text) <= 1500:
+                raise ValueError('읽을 문장을 1~1,500자로 입력하세요.')
+            if prefs['piper']:
+                model = local_path(prefs['piper'],('.onnx',))
+                local_path(model+'.json',('.json',))
+            else:
+                model = _weights(self.root/'models',_VOICE,cancel)
+                _weights(self.root/'models',_VOICE+'.json',cancel)
+            return dict(text='음성을 만들었습니다.',audio=self._worker(dict(data,model=model,text=text),cancel))
+        return dict(text=self._worker(data,cancel))

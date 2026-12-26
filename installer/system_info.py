@@ -11,6 +11,8 @@ import tempfile
 import uuid
 
 GIB = 1024**3
+DESK_VERSION = '2.1.0'
+DESK_SERIES = DESK_VERSION.rsplit('.', 1)[0]
 
 
 def known_folder(number, fallback):
@@ -28,7 +30,7 @@ def directories(home=None, local=None, docs=None, desktop=None):
     desktop = Path(desktop or known_folder(16, home/'Desktop'))
     models = docs/'ChatGPT'/'로컬 모델'
     return dict(home=home, local=local, docs=docs, desktop=desktop, models_root=models,
-                desk=local/'Programs'/'ModelDesk'/'2.0.0', cache=local/'ModelDeskSetup',
+                desk=local/'Programs'/'ModelDesk'/DESK_VERSION, cache=local/'ModelDeskSetup',
                 atomic=local/'AtomicChat-Qwen4', codex_io=home/'Tools'/'codex-io'/'v1.0.0',
                 fast=models/'Mistral-5-Nano-Fast', m95=models/'Mistral-5-Nano-95B-Uncensored',
                 glimmer=models/'Glimmer-1.5-Turbo')
@@ -97,8 +99,8 @@ def volume_error(anchor, precise=False):
     return ''
 
 
-def _save_link(path, target):
-    """Create a shell link with wide strings on the installer worker thread."""
+def _shell_link(path, target=None):
+    """Save a new link or read the raw target of an existing one without Resolve."""
     ole = ctypes.WinDLL('ole32')
     ptr, integer, wide = ctypes.c_void_p, ctypes.c_int32, ctypes.c_wchar_p
     ole.CoInitializeEx.argtypes = (ptr, integer)
@@ -132,10 +134,16 @@ def _save_link(path, target):
     try:
         check(ole.CoCreateInstance(clsid, None, 1, shell_iid, ctypes.byref(shell)),
               'CoCreateInstance(IShellLinkW)')
-        check(method(shell, 20, wide)(shell, str(target)), 'IShellLinkW.SetPath')
-        check(method(shell, 9, wide)(shell, str(target.parent)), 'IShellLinkW.SetWorkingDirectory')
         check(method(shell, 0, ptr, ctypes.POINTER(ptr))(shell, file_iid, ctypes.byref(persist)),
               'QueryInterface(IPersistFile)')
+        if target is None:
+            check(method(persist, 5, wide, integer)(persist, str(path), 0), 'IPersistFile.Load')
+            value = ctypes.create_unicode_buffer(32768)
+            check(method(shell, 3, wide, integer, ptr, integer)(
+                shell, value, len(value), None, 4), 'IShellLinkW.GetPath')  # SLGP_RAWPATH
+            return value.value
+        check(method(shell, 20, wide)(shell, str(target)), 'IShellLinkW.SetPath')
+        check(method(shell, 9, wide)(shell, str(target.parent)), 'IShellLinkW.SetWorkingDirectory')
         check(method(persist, 6, wide, integer)(persist, str(path), 1), 'IPersistFile.Save')
     finally:
         if persist:
@@ -154,25 +162,32 @@ def _new_link(link, target):
     os.close(fd)
     temp = Path(name)
     try:
-        _save_link(temp, target)
+        _shell_link(temp, target)
         if not temp.stat().st_size:
             raise OSError('저장된 바로가기 파일이 비어 있습니다.')
         try:
             os.rename(temp, link)
+            return True
         except FileExistsError:
-            pass
+            return False
     finally:
         temp.unlink(missing_ok=True)
 
 
-def shortcuts(roots, selected):
-    """Preserve existing desktop links and report failures individually."""
-    if os.name != 'nt':
-        return []
-    items = [
-        ('Model Desk',roots['desk']/'Start.cmd'),
-        ('Model Desk Terminal',roots['desk']/'Terminal.cmd'),
-    ]
+def _current_link(link, target):
+    try:
+        if getattr(link.lstat(), 'st_file_attributes', 0) & 0x400 or link.is_symlink():
+            return False
+        return os.path.normcase(_shell_link(link)) == os.path.normcase(str(target))
+    except (OSError, ValueError, ctypes.ArgumentError):
+        return False
+
+
+def _windows_shortcuts(roots, selected):
+    items = []
+    if 'desk' in selected:
+        items.extend([('Model Desk',roots['desk']/'Start.cmd'),
+                      ('Model Desk Terminal',roots['desk']/'Terminal.cmd')])
     if 'qwen' in selected:
         items.append(('Qwen4 제어센터',roots['docs']/'Qwen4-ControlCenter/QwenHub.exe'))
     if 'mistral' in selected:
@@ -186,8 +201,26 @@ def shortcuts(roots, selected):
         try:
             if not target.is_file():
                 warnings.append('바로가기 대상이 없습니다. '+str(target))
-            elif not os.path.lexists(link):
+                continue
+            old = roots['desk'].parent/'2.0.0'/target.name
+            if target.parent == roots['desk'] and old.is_file():
+                alternate = roots['desktop']/f'{name} {DESK_SERIES}.lnk'
+                if os.path.lexists(link) and not _current_link(link, target):
+                    if os.path.lexists(alternate):
+                        if not _current_link(alternate, target):
+                            warnings.append(f'기존 바로가기를 유지했습니다. 새 버전은 {target}에서 실행하세요.')
+                    elif _new_link(alternate, target):
+                        warnings.append(f'기존 바로가기를 유지했습니다. 새 버전을 열려면 “{alternate.stem}” 바로가기를 사용하세요.')
+                    continue
+                if os.path.lexists(alternate) and _current_link(alternate, target):
+                    continue
+            if not os.path.lexists(link):
                 _new_link(link, target)
         except (OSError, ValueError, ctypes.ArgumentError) as exc:
             warnings.append(f'바로가기를 만들지 못했습니다. {link} ({exc}) 직접 실행 파일은 {target}입니다.')
     return warnings
+
+
+def shortcuts(roots, selected):
+    """Preserve existing desktop links and report failures individually."""
+    return _windows_shortcuts(roots, selected) if os.name == 'nt' else []

@@ -43,7 +43,19 @@ def check_server(roots):
         else:
             raise TimeoutError('No response')
         state = api('state')
-        assert state['version']=='2.0.0'
+        assert state['version']=='2.1.0'
+        assert state['prefs']['memory'] and not state['memories']
+        pk = api('memory_save', text='새 PC 테스트')['id']
+        assert api('state')['memories'][0]['text']=='새 PC 테스트'
+        api('memory_delete',id=pk)
+        assert not api('state')['memories']
+        subprocess.run([str(python),'-I','-B','-X','utf8','-c',
+                        'import sys;sys.path.insert(0,sys.argv[1]);from prompt_toolkit import PromptSession',
+                        str(app/'runtime/terminal')],cwd=app,timeout=40,check=True)
+        session = subprocess.run([str(python),'-I','-B','-X','utf8',str(app/'desk_cli.py'),'--port',str(port)],
+                       input='/help\n/quit\n',text=True,encoding='utf-8',capture_output=True,
+                       cwd=app,timeout=40,check=True)
+        assert '/image' in session.stdout,session.stdout
         # Windows Known Folders differ from the temporary profile used in this test.
         custom = {k:str(roots[engine.FOLDERS[k]]) for k in ('qwen','mistral','glimmer')}
         api('config',**{**state['config'],**custom})
@@ -58,7 +70,7 @@ def check_server(roots):
             proc.wait(timeout=10)
 
 
-def run(folder, archives=None):
+def run(folder, archives=None, desk_archive=None):
     home = folder/'테스트 PC'
     roots = system_info.directories(home,home/'Local',home/'Documents',home/'Desktop')
     roots['desktop'].mkdir(parents=True)
@@ -76,6 +88,10 @@ def run(folder, archives=None):
                 digest = hashlib.sha256(b'GGUF').hexdigest()
                 item.spec.update(size=4,sha256=digest,parts=[dict(asset='fixture.gguf',size=4,sha256=digest)])
                 item.path.write_bytes(b'GGUF')
+            elif item.model == 'desk' and desk_archive:
+                # Seed the regular installer cache. Keep the expected size and
+                # digest from versions.json, even when testing before release.
+                shutil.copyfile(desk_archive,item.path)
             elif archives:
                 shutil.copyfile(archives/item.spec['sha256'],item.path)
     logged = set()
@@ -114,6 +130,7 @@ def run(folder, archives=None):
 if __name__=='__main__':
     parser = ArgumentParser()
     parser.add_argument('--archives',type=Path)
+    parser.add_argument('--desk-archive',type=Path,help='Pre-release ZIP matching installer/versions.json')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        run(Path(temp).resolve(),args.archives)
+        run(Path(temp).resolve(),args.archives,args.desk_archive)
