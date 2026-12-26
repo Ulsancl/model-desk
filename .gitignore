@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 runtime/
 *.sqlite3*
+
+/build/
+/dist/
+/ModelDesk-Setup-windows-x64.spec

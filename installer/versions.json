@@ -1,0 +1,33 @@
+{
+  "desk": {
+    "repo": "model-desk",
+    "tag": "v2.0.0",
+    "asset": "ModelDesk-windows-x64.zip",
+    "size": 69988369,
+    "sha256": "216c5e1cf1b4504d57d0d5e3c33c419ac84ceec71dd2acabd42de4c7d70679fe"
+  },
+  "glimmer": {
+    "repo": "glimmer-1.5-setup",
+    "tag": "v1.0.0",
+    "commit": "99ccb65c0671beccbd6457e830e41d2c9f162849",
+    "tree_sha256": "c8c3e316ed4f7c676e693cfe03e7e2e403d44c350c9722c9514849f08edec44d",
+    "device_data": {
+      "url": "https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-device-gfx1151",
+      "asset": "rocm_sdk_device_gfx1151-10.1.0-py3-none-win_amd64.whl",
+      "size": 147106791,
+      "sha256": "fae4c7c597a632dbc73ad6f986c0554fce951e4d85900ff7c61102004a06fcda"
+    }
+  },
+  "mistral": {
+    "repo": "mistral-5-nano-setup",
+    "tag": "v1.0.0",
+    "commit": "5e07bde29d85050b44520d48ffa26574c255669d",
+    "tree_sha256": "325dc1c976ba2a5bc38adfbdbc19b969f4287708dfef67288c8d22836263bb21"
+  },
+  "qwen": {
+    "repo": "qwen4-local-setup",
+    "tag": "v1.0.0",
+    "commit": "85bcfd8b227eb7a97fb388ee2b4bc5041956d57a",
+    "tree_sha256": "7f66eb311638620d290f13115354afe76e5ae8049efaad49ed746903d28b319c"
+  }
+}

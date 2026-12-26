@@ -2,13 +2,22 @@
 
 **Windows 11 x64용** · Qwen4, Mistral 5 Nano, Glimmer 1.5 Turbo
 
-**[Windows 실행 패키지 다운로드](https://github.com/Ulsancl/model-desk/releases/latest/download/ModelDesk-windows-x64.zip)** · [릴리스 및 변경 내역](https://github.com/Ulsancl/model-desk/releases)
+**[새 PC용 통합 설치 프로그램 받기 (.exe)](https://github.com/Ulsancl/model-desk/releases/download/v2.0.0/ModelDesk-Setup-windows-x64.exe)** · [SHA-256](https://github.com/Ulsancl/model-desk/releases/download/v2.0.0/ModelDesk-Setup-windows-x64.exe.sha256) · [전체 릴리스](https://github.com/Ulsancl/model-desk/releases)
 
-일반 사용자는 릴리스의 `ModelDesk-windows-x64.zip`을 받으면 됩니다. GitHub에서 자동으로 만드는 소스 ZIP에는 실행용 런타임이 빠져 있습니다.
+## 새 PC에 한 번에 설치하기
+
+1. **Windows 11 x64**에서 AMD 그래픽 드라이버를 먼저 설치한다. 세 엔진은 **Radeon 8060S (gfx1151)** 기준이다. 시스템 메모리 128GB와 로컬 NTFS 드라이브 여유 공간 200GB 이상을 권장한다. 다른 GPU에서는 설치를 마쳐도 모델이 실행되지 않을 수 있다.
+2. **ModelDesk-Setup-windows-x64.exe**를 실행한다. 모델 3개가 기본으로 선택되어 있다. 경로와 저장 공간을 확인한 다음 **모두 설치**를 누른다. 별도 Python이나 Git 설치가 필요 없다.
+3. 첫 설치 시 제어센터, 모델 가중치, 엔진과 도구 등 약 **140GB (130.3GiB)** 를 내려받는다. **일시 중지** 후 같은 설치 파일을 다시 열어 같은 항목을 선택하면 저장된 파일을 검사한 뒤 이어받는다.
+4. **Model Desk 열기**를 누르고 사용할 모델 하나를 시작한다. 다음부터는 바탕화면의 **Model Desk**로 열 수 있다. 터미널은 제어센터를 켠 뒤 **Model Desk Terminal**로 연결한다.
+
+설치 프로그램에는 코드 서명이 없어 Windows SmartScreen 경고가 표시될 수 있다. [설치 경로, 파일 검증 및 문제 해결](installer/README.md)을 참고한다. **기존 PC의 대화와 자료**까지 옮기려면 반품 전에 센터를 종료하고 `%LOCALAPPDATA%\ModelDesk` 폴더를 별도로 백업한다.
 
 ![Model Desk 통합 제어센터](docs/dashboard.png)
 
-## 처음 실행하기
+## 모델이 이미 설치되어 있을 때
+
+[제어센터만 받기 (.zip)](https://github.com/Ulsancl/model-desk/releases/download/v2.0.0/ModelDesk-windows-x64.zip)를 선택한다. GitHub에서 자동으로 만드는 소스 ZIP에는 실행용 런타임이 빠져 있다.
 
 1. 배포판 ZIP을 `C:\AI`처럼 짧은 로컬 경로에 **모두 압축 해제**한다. `runtime`과 `static`은 그대로 둔다.
 2. **Start.cmd**를 더블클릭한다. 실행 창은 열어 둔다. 기본 브라우저가 열리지 않으면 같은 PC에서 [제어센터 열기](http://127.0.0.1:18943/)를 누른다.
@@ -16,7 +25,7 @@
 4. **모델 시작**을 누른다. 처음에는 하나만 실행한다. **빠른 대화**에서 모델을 골라 질문한다. Enter로 전송하고 Shift+Enter로 줄을 바꾼다.
 5. 사용이 끝나면 왼쪽 아래 **전원 버튼**으로 종료한다. 브라우저 탭만 닫으면 센터가 계속 실행된다. 실행 중인 작업이 끝난 뒤 종료한다.
 
-이 배포판에 제어센터 실행용 Python, Node.js와 npm, uv와 uvx가 들어 있다. 기존 설치본의 엔진·가중치·드라이버는 따로 필요하다. 선택한 도구의 패키지, 언어 서버, 임베딩 모델은 첫 실행 시 인터넷으로 내려받는다. 제어센터를 열거나 모델에 질문하는 데 클라우드 API 키는 필요 없다.
+제어센터 전용 ZIP에 실행용 Python, Node.js와 npm, uv와 uvx가 들어 있다. 기존 설치본의 엔진·가중치·드라이버는 따로 필요하다. 선택한 도구의 패키지, 언어 서버, 임베딩 모델은 첫 실행 시 인터넷으로 내려받는다. 제어센터를 열거나 모델에 질문하는 데 클라우드 API 키는 필요 없다.
 
 ## 2.0에서 웹과 터미널 함께 쓰기
 
