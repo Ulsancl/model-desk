@@ -38,7 +38,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.p.remember(self.folder, "")["memory"], "")
         sub = self.root / "문서"
         sub.mkdir()
-        (sub / "README.md").write_text("첫줄\n검토할 단어\n", encoding="utf-8")
+        (sub / "README.md").write_text("첫줄\n검토할 단어\n", encoding="utf-8", newline="\n")
         (sub / "cat.png").write_bytes(b"binary")
         self.assertEqual(self.p.tree(self.folder).splitlines(), ["main.py", "문서/README.md"])
         self.assertIn("문서/README.md:2: 검토할 단어", self.p.search(self.folder, "단어"))

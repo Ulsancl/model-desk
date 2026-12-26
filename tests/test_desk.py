@@ -44,6 +44,7 @@ class DeskTests(unittest.TestCase):
         self.glimmer.chat.side_effect = lambda *a, **kw: self.reply("glimmer", *a, **kw)
         self.glimmer.bench_config.return_value = {"port": 19023, "api_key": "private-bench-key"}
         self.tools.status.return_value = {}
+        self.tools.index_status.return_value = {"folder": "", "stale": False, "reason": ""}
         self.tools.run.return_value = "결과"
         with patch.object(center, "defaults", return_value=folders), \
              patch.object(center, "Hosts", return_value=self.hosts), \
@@ -83,7 +84,11 @@ class DeskTests(unittest.TestCase):
             called, messages, effort, _ = self.calls[-1]
             self.assertEqual((called, effort), (name, "low"))
             prompt = messages[-1]["content"]
-            self.assertEqual(prompt.count("항구는 울산에 있습니다."), 1)
+            # 동일 자료는 첫 요청의 위치를 보존하고 이후에는 자료 번호만 전달한다.
+            self.assertEqual(sum(m["content"].count("항구는 울산에 있습니다.") for m in messages), 1)
+            self.assertIn("항구는 울산에 있습니다.", messages[1]["content"])
+            if name != "qwen":
+                self.assertIn(f"[앞에서 제공한 자료 재사용] {pk}", prompt)
             self.assertNotIn("선택하지 않은 문장", prompt)
             self.assertIn(question, prompt)
             if name != "qwen":

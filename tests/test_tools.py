@@ -1,6 +1,7 @@
 """Offline tests. No npm/uv installs, GPU sessions or downloads required."""
 import json
 from io import BytesIO
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import sys
@@ -92,6 +93,10 @@ class ToolTests(unittest.TestCase):
 
     def test_index_survives_restart_and_reindex(self):
         calls = []
+        # A QMD hit is only valid while the original path and content hash agree.
+        source = self.docs / "report.md"
+        source.write_text("한글 검색\n문서 경로\n중간 결과",encoding="utf-8")
+        digest = sha256(source.read_bytes()).hexdigest()
 
         def fake_run(cmd, cwd, timeout, env):
             calls.append(cmd)
@@ -99,10 +104,10 @@ class ToolTests(unittest.TestCase):
             if "collection" in cmd:
                 (cwd / (cmd[cmd.index("--index")+1] + ".yml")).touch()
                 with sqlite3.connect(env["INDEX_PATH"]) as c:
-                    c.executescript("""CREATE TABLE documents(active INTEGER, hash TEXT);
-                                       INSERT INTO documents VALUES (1,'item');
-                                       CREATE TABLE content_vectors(hash TEXT,total_chunks INTEGER);
-                                       INSERT INTO content_vectors VALUES('item',1);""")
+                    c.executescript("""CREATE TABLE documents(active INTEGER, hash TEXT, path TEXT);
+                                       CREATE TABLE content_vectors(hash TEXT,total_chunks INTEGER);""")
+                    c.execute("INSERT INTO documents VALUES (1,?,?)",(digest,source.name))
+                    c.execute("INSERT INTO content_vectors VALUES (?,1)",(digest,))
                 c.close()
             return "evidence/report.md:3 중간 결과"
 
@@ -112,7 +117,13 @@ class ToolTests(unittest.TestCase):
             for _ in range(2):
                 self.tools.run("qmd_index", {"path": str(self.docs)})
             self.assertIn("update", calls[2])
-            out = st.SharedTools(self.home).run("qmd_search", {"query": "한글 검색"})
+            restarted=st.SharedTools(self.home)
+            self.assertFalse(restarted.index_status()["stale"])
+            out = restarted.run("qmd_search", {"query": "한글 검색"})
+            source.write_text("변경된 원문",encoding="utf-8")
+            self.assertTrue(restarted.index_status()["stale"])
+            with self.assertRaises(ValueError):
+                restarted.run("qmd_search", {"query": "한글 검색"})
         self.assertIn("report.md:3", out)
         self.assertIn("vec: 한글 검색", calls[-1])
         self.assertIn("5", calls[-1])

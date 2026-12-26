@@ -10,7 +10,9 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.request import urlopen
@@ -196,6 +198,241 @@ def _rpc(proc, seq, method, params):
     raise RuntimeError("Serena에서 요청에 맞는 응답을 받지 못했습니다.")
 
 
+def _qmd_input(entry, query):
+    """Only use the multiline contract with the verified, pinned CLI package."""
+    semantic = "vec: " + query
+    if not entry:
+        return semantic
+    try:
+        path = Path(entry[-1])
+        package = json.loads((path.parent.parent / "package.json").read_text("utf-8"))
+        if (package.get("name"), package.get("version")) != ("@tobilu/qmd", "2.9.0"):
+            return semantic
+    except (OSError, ValueError, AttributeError):
+        return semantic
+    # Put identifiers first. Quoting makes a hyphen an identifier separator,
+    # never a negation. Preserve the complete original text for the vector.
+    exact = re.findall(r"(?<![A-Za-z0-9_])(?:[A-Za-z]+[-_./:]\w*?[0-9]+(?:[-_.][A-Za-z0-9]+)*"
+                       r"|[A-Za-z]+[0-9]+|[A-Za-z_][A-Za-z0-9_]*(?=\())(?![A-Za-z0-9_])", query, re.ASCII)
+    words = list(dict.fromkeys(exact or re.findall(r"[\w]+(?:[-.][\w]+)*", query)))[:20]
+    if not words:
+        return semantic
+    return "lex: " + " ".join(f'"{w}"' for w in words) + "\n" + semantic
+
+
+_QMD_STALE = "Markdown 원본이나 색인이 변경되었습니다. 도구함에서 해당 폴더를 다시 색인하세요."
+_QMD_SCAN_BYTES = 512 * 1024**2
+_QMD_SCAN_ENTRIES = 50_000
+
+
+def _qmd_folder(value):
+    from projects import _folder
+    if not isinstance(value, str) or len(value) > 4096:
+        raise ValueError("Markdown 폴더 또는 프로젝트의 로컬 절대 경로를 입력하세요.")
+    return _folder(value)
+
+
+def _qmd_snapshot(folder):
+    """Hash raw Markdown, including edits that preserve size and timestamp."""
+    from projects import _link, _private
+    deadline = time.monotonic() + 30
+    pending, files = [folder], {}
+    remaining, entries = _QMD_SCAN_BYTES, _QMD_SCAN_ENTRIES
+    while pending:
+        directory = pending.pop()
+        if _link(directory.lstat()) or directory.resolve(strict=True) != directory:
+            raise ValueError(_QMD_STALE)
+        with os.scandir(directory) as children:
+            for child in children:
+                entries -= 1
+                if entries < 0 or time.monotonic() > deadline:
+                    raise ValueError("원본 확인 한도(5만 항목 또는 30초)를 넘었습니다. 폴더를 나눠 주세요.")
+                # DirEntry.stat() on Windows may report zero links and inode.
+                path = Path(child.path)
+                info = path.lstat()
+                # QMD walks this same folder independently. Skipping links here
+                # would leave the CLI free to index untracked external content.
+                if _link(info):
+                    raise ValueError("링크나 정션이 없는 Markdown 폴더를 선택하세요.")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                    continue
+                if path.suffix.lower() != ".md":
+                    continue
+                rel = path.relative_to(folder)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or any(_private(part) for part in rel.parts)):
+                    raise ValueError("비공개 경로나 링크가 포함된 Markdown 폴더는 색인할 수 없습니다.")
+                remaining -= info.st_size
+                if remaining < 0:
+                    raise ValueError("Markdown 원본 합계가 512 MiB를 넘습니다. 폴더를 나눠 주세요.")
+                digest = sha256()
+                with path.open("rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        raise ValueError(_QMD_STALE)
+                    while chunk := stream.read(1024**2):
+                        if stream.tell() > info.st_size or time.monotonic() > deadline:
+                            raise ValueError(_QMD_STALE)
+                        digest.update(chunk)
+                    if stream.tell() != info.st_size or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+                        raise ValueError(_QMD_STALE)
+                files[rel.as_posix()] = digest.hexdigest()
+    return files
+
+
+def _qmd_write(path, text):
+    out = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+    pending = Path(out.name)
+    try:
+        with out:
+            out.write(text)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _qmd_validate_rows(conn, files, scope):
+    """Bind active QMD rows to their own paths, even when content is duplicated."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
+    if "path" not in columns:
+        label = "프로젝트" if scope else "공통"
+        raise ValueError(f"{label} 색인 경로를 확인할 수 없습니다. QMD 2.9.0으로 다시 색인하세요.")
+    seen = set()
+    for path, digest in conn.execute("SELECT path, hash FROM documents WHERE active=1"):
+        if not isinstance(path, str):
+            raise ValueError(_QMD_STALE)
+        rel = path.replace("\\", "/")
+        if rel in seen or rel not in files or files[rel] != digest:
+            raise ValueError(_QMD_STALE)
+        seen.add(rel)
+    if not seen or seen != files.keys():
+        raise ValueError("색인에서 일부 원본 경로가 누락되었습니다. Markdown 폴더를 확인하고 다시 색인하세요.")
+
+
+def _qmd_marker_text(marker):
+    from projects import _link
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return ""
+    if _link(info) or not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16384:
+        raise ValueError(_QMD_STALE)
+    return marker.read_text("utf-8")
+
+
+class _QmdIndex:
+    """One source snapshot shared by status, query and refresh checks."""
+    def __init__(self, home, scope, marker, folder):
+        if folder.is_relative_to(home) or home.is_relative_to(folder):
+            raise ValueError("도구 저장소와 분리된 Markdown 폴더를 선택하세요.")
+        self.scope, self.marker, self.folder = scope, marker, folder
+        identity = (scope + "\0" if scope else "") + str(folder)
+        self.name = "docs-" + sha256(os.fsencode(identity)).hexdigest()[:16]
+        self.db = home / f"{self.name}.sqlite"
+        self.manifest = home / f"{self.name}.json"
+        self.model = home / _EMBED
+        self.files = _qmd_snapshot(folder)
+        self.record = json.dumps({"version": 1, "scope": scope, "folder": str(folder), "files": self.files},
+                                 ensure_ascii=False, sort_keys=True)
+
+    def check(self):
+        if _qmd_marker_text(self.marker) != str(self.folder):
+            raise ValueError(_QMD_STALE)
+        if not self.db.is_file() or not self.model.is_file():
+            raise ValueError("검색 색인 또는 임베딩 파일을 찾을 수 없습니다. 다시 색인하세요.")
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as conn:
+            if not self.manifest.is_file():
+                # The empty legacy store can exercise the CLI but never supply evidence.
+                if not self.scope and not self.files and not conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    return False
+                raise ValueError(_QMD_STALE)
+            record = self.record.encode("utf-8")
+            if self.manifest.stat().st_size != len(record) or self.manifest.read_bytes() != record:
+                raise ValueError(_QMD_STALE)
+            _qmd_validate_rows(conn, self.files, self.scope)
+        return True
+
+
+def _mcp_text(result):
+    if not isinstance(result, dict):
+        raise RuntimeError("Serena 응답 형식이 잘못되었습니다.")
+    body = _clean("\n".join(item["text"] for item in result.get("content", [])
+                             if isinstance(item, dict) and item.get("type") == "text"
+                             and isinstance(item.get("text"), str)))
+    if result.get("isError") or not body:
+        raise RuntimeError(body or "Serena에서 결과를 가져오지 못했습니다.")
+    return body
+
+
+def _reference_target(text, symbol, folder):
+    """Only a unique, local definition may lead to a second tool call."""
+    from projects import _target
+    try:
+        result = json.loads(text)
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict):
+            return None
+        name, rel = result.get("name_path"), result.get("relative_path")
+        if (not isinstance(name, str) or not isinstance(rel, str) or len(name) > 512
+                or not (name == symbol or name.endswith("/" + symbol))
+                or not _target(folder, rel).is_file()):
+            return None
+        return {"name_path": name, "relative_path": rel}
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def _serena_query(proc, folder, symbol):
+    init = _rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                       "clientInfo": {"name": "local-model-center", "version": "1.0"}})
+    _rpc(proc, None, "notifications/initialized", {})
+    # Older local servers do not advertise discovery. Preserve their definition-only path.
+    capabilities = init.get("capabilities", {}) if isinstance(init, dict) else {}
+    tools = None
+    seq = 2
+    if isinstance(capabilities, dict) and "tools" in capabilities:
+        tools = set()
+        params = {}
+        for _ in range(4):
+            page = _rpc(proc, seq, "tools/list", params)
+            seq += 1
+            if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+                raise RuntimeError("Serena 도구 목록을 읽을 수 없습니다.")
+            tools.update(t["name"] for t in page["tools"] if isinstance(t, dict) and isinstance(t.get("name"), str))
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+                break
+            params = {"cursor": cursor}
+
+    def call(name, args):
+        nonlocal seq
+        result = _rpc(proc, seq, "tools/call", {"name": name, "arguments": args})
+        seq += 1
+        return _mcp_text(result)
+
+    body = ""
+    if tools is None or "find_symbol" in tools:
+        body = call("find_symbol", {"name_path_pattern": symbol, "include_body": False, "max_answer_chars": 32000})
+    if tools is None:
+        return body
+    target = _reference_target(body, symbol, folder) if body else None
+    if target and "find_referencing_symbols" in tools:
+        refs = call("find_referencing_symbols", {**target, "max_answer_chars": 16000})
+        return body + "\n\n참조 위치 · 호출 및 관련 테스트 후보\n" + refs[:16000]
+    if "search_for_pattern" in tools and re.fullmatch(r"[\w./]+", symbol):
+        # Literal lookup only, in non-ignored project source files. Never send a user regex.
+        name = re.split(r"[./]", symbol)[-1]
+        if name:
+            refs = call("search_for_pattern", {"substring_pattern": r"\b" + re.escape(name) + r"\b",
+                        "restrict_search_to_code_files": True, "skip_ignored_files": True,
+                        "multiline": False, "max_answer_chars": 12000})
+            return (body + "\n\n텍스트 일치 후보 · 동일 심볼의 호출로 확정하지 않음\n" + refs[:12000]).strip()
+    if not body:
+        raise RuntimeError("Serena가 심볼 또는 코드 검색 도구를 제공하지 않습니다.")
+    return body + "\n\n참조 탐색 미지원 또는 정의가 여러 개여서 위치만 표시합니다."
+
+
 class SharedTools:
     def __init__(self, data_dir: Path):
         self.home = Path(data_dir).resolve()
@@ -270,36 +507,86 @@ class SharedTools:
         finally:
             self._lock.release()
 
+    def _index_marker(self, project):
+        scope = ""
+        if project != "":
+            normalized = os.path.normcase(str(_qmd_folder(project)))
+            scope = sha256(os.fsencode(normalized)).hexdigest()[:32]
+        return scope, self.home / (f"active-index-{scope}.txt" if scope else "active-index.txt")
+
+    def index_status(self, project=""):
+        """Inspect only the selected scope. Never install tools or run a query."""
+        scope, marker = self._index_marker(project)
+        folder = ""
+        try:
+            path = _qmd_marker_text(marker)
+            if not path:
+                return {"folder": "", "stale": False, "reason": ""}
+            folder = _qmd_folder(path)
+            index = _QmdIndex(self.home, scope, marker, folder)
+            if not index.check():
+                raise ValueError(_QMD_STALE)
+        except (OSError, sqlite3.Error, UnicodeError):
+            return {"folder": str(folder), "stale": True, "reason": _QMD_STALE}
+        except ValueError as exc:
+            return {"folder": str(folder), "stale": True, "reason": str(exc)}
+        return {"folder": str(folder), "stale": False, "reason": ""}
+
+    def index_path(self, project=""):
+        status = self.index_status(project)
+        return "" if status["stale"] else status["folder"]
+
     def _qmd(self, args, indexing):
-        marker = self.home / "active-index.txt"
+        """An explicitly selected external folder belongs to one project scope."""
+        scope, marker = self._index_marker(args.get("project",""))
         if indexing:
             if args.get("embedding", "qwen") != "qwen":
                 raise ValueError("이 버전은 Qwen3 Embedding만 지원합니다.")
-            folder = _path(args)
+            folder = _qmd_folder(args.get("path"))
         else:
             query = _query(args)
-            if not marker.is_file():
-                raise ValueError("먼저 Markdown 폴더를 색인하세요.")
-            folder = Path(marker.read_text("utf-8"))
-        name = "docs-" + sha256(os.fsencode(str(folder))).hexdigest()[:16]
-        db = self.home / f"{name}.sqlite"
-        model = self.home / _EMBED
+            path = _qmd_marker_text(marker)
+            if not path:
+                raise ValueError("이 프로젝트에서 먼저 Markdown 폴더를 색인하세요.")
+            folder = _qmd_folder(path)
+            if "path" in args and _qmd_folder(args["path"]) != folder:
+                raise ValueError(_QMD_STALE)
+        index = _QmdIndex(self.home, scope, marker, folder)
+        name, db, model = index.name, index.db, index.model
+        if not indexing:
+            verified = index.check()
         env = {"QMD_EMBED_MODEL": str(model), "QMD_CONFIG_DIR": str(self.home),
                "XDG_CACHE_HOME": str(self.home / "cache"), "INDEX_PATH": str(db),
                "QMD_EMBED_PARALLELISM": "1"}
         cmd = [*self._npm("qmd"), "--index", name]
         if not indexing:
-            if not db.is_file() or not model.is_file():
-                raise ValueError("검색 색인 또는 임베딩 파일을 찾을 수 없습니다. 다시 색인하세요.")
-            # vsearch also loads a 1.7B expansion model. A typed query uses only Qwen3.
-            body = _run([*cmd, "query", "vec: " + query, "--no-rerank",
-                         "-c", "evidence", "-n", "5", "--format", "md"],
-                        self.home, 300, env)
-            return f"검색 폴더 · {folder}\n\n" + (body or "일치하는 자료가 없습니다.")
+            # A typed lex + vec document invokes QMD's reciprocal rank fusion,
+            # without loading a separate query expansion or reranking model.
+            document = _qmd_input(cmd[:-2], query)
+            flags = ["--no-rerank", "-c", "evidence", "-n", "5", "--format", "md"]
+            try:
+                body = _run([*cmd, "query", document, *flags], self.home, 300, env)
+            except RuntimeError as exc:
+                # Do not retry timeouts, resource errors or unrelated failures.
+                if "\n" not in document or not re.search(
+                        r"structured quer|query document|lex:|unexpected (?:line|newline)", str(exc), re.I):
+                    raise
+                document = "vec: " + query
+                body = _run([*cmd, "query", document, *flags], self.home, 300, env)
+            still_verified = index.check()
+            if _qmd_snapshot(folder) != index.files:
+                raise ValueError(_QMD_STALE)
+            mode = "어휘 + 벡터" if "\n" in document else "벡터"
+            if not verified or not still_verified:
+                # Never expose a result from an empty legacy database without a baseline.
+                body = _QMD_STALE
+            return f"검색 폴더 · {folder} · {mode}\n\n" + (body or "일치하는 자료가 없습니다.")
         if not (self.home / f"{name}.yml").is_file():
             task = ["collection", "add", str(folder), "--name", "evidence", "--mask", "**/*.md"]
         else:
             task = ["update"]
+        # A failed update may leave a partially modified database on disk.
+        _qmd_write(index.manifest, "{}")
         _run([*cmd, *task], self.home, 600, env)
         if not db.is_file():
             raise RuntimeError("QMD가 색인 파일을 만들지 못했습니다.")
@@ -307,16 +594,19 @@ class SharedTools:
             count = conn.execute("SELECT count(*) FROM documents WHERE active=1").fetchone()[0]
             if not count:
                 raise ValueError("폴더에 색인할 Markdown(.md) 파일이 없습니다.")
+            _qmd_validate_rows(conn, index.files, scope)
             _embedding(model)
             _run([*cmd, "embed"], self.home, 1900, env)
             n = conn.execute("""SELECT count(*) FROM documents d WHERE active=1 AND EXISTS
                               (SELECT 1 FROM content_vectors v WHERE d.hash=v.hash
                                GROUP BY v.hash HAVING count(*) >= max(v.total_chunks))""").fetchone()[0]
+            _qmd_validate_rows(conn, index.files, scope)
         if n != count:
             raise RuntimeError(f"임베딩 미완료 · 문서 {count}개 중 {n}개. 모델 다운로드를 확인한 뒤 다시 색인하세요.")
-        pending = marker.with_suffix(".pending")
-        pending.write_text(str(folder), encoding="utf-8")
-        pending.replace(marker)
+        if _qmd_snapshot(folder) != index.files:
+            raise ValueError(_QMD_STALE)
+        _qmd_write(index.manifest, index.record)
+        _qmd_write(marker, str(folder))
         return f"색인 완료 · {folder}\nMarkdown {count}개 · Qwen3 Embedding 0.6B Q8_0"
 
     def _serena(self, folder, symbol):
@@ -338,14 +628,7 @@ class SharedTools:
                 "--transport", "stdio", "--enable-web-dashboard", "false", "--open-web-dashboard", "false",
                 "--enable-gui-log-window", "false", "--log-level", "ERROR"]
         with _process(cmd, self.home, 300, {"SERENA_HOME": str(home)}, interactive=True) as proc:
-            _rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                         "clientInfo": {"name": "local-model-center", "version": "1.0"}})
-            _rpc(proc, None, "notifications/initialized", {})
-            result = _rpc(proc, 2, "tools/call", {"name": "find_symbol", "arguments": {
-                "name_path_pattern": symbol, "include_body": False, "max_answer_chars": 32000}})
-        body = _clean("\n".join(item["text"] for item in result.get("content", []) if item.get("type") == "text"))
-        if result.get("isError") or not body:
-            raise RuntimeError(body or "Serena에서 결과를 가져오지 못했습니다.")
+            body = _serena_query(proc, folder, symbol)
         return f"프로젝트 · {folder}\n심볼 · {symbol}\n\n{body}"
 
     def _bench(self, args):

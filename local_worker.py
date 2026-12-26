@@ -26,22 +26,47 @@ def retrieve(notes, query):
         client.close()
 
 
+def timed_segments(segments):
+    """pywhispercpp returns centiseconds. Keep the original text for later corrections."""
+    rows = []
+    for segment in segments:
+        start, end, raw = segment.t0, segment.t1, segment.text
+        if (type(start) is not int or type(end) is not int or not 0 <= start <= end <= 180000
+                or not isinstance(raw, str) or (rows and start * 10 < rows[-1]["start_ms"])):
+            raise ValueError("받아쓰기 구간의 시간을 확인하세요.")
+        if raw.strip():
+            rows.append(dict(start_ms=start * 10, end_ms=end * 10, text=raw))
+    if not rows:
+        raise ValueError("음성에서 문장을 찾지 못했습니다.")
+    return rows
+
+
 def transcribe(path, model):
     import miniaudio
     import numpy as np
     from pywhispercpp.model import Model
     # Decode locally. Do not use ffmpeg or shell interpolation of user paths.
-    raw = Path(path).read_bytes()
-    if miniaudio.get_file_info(path).duration > 1800:
+    if not 0 < miniaudio.get_file_info(path).duration <= 1800:
         raise ValueError('30분 이내의 음성을 선택하세요.')
+    with Path(path).open('rb') as f:
+        raw = f.read(100 * 1024**2 + 1)
+    if len(raw) > 100 * 1024**2:
+        raise ValueError("100 MiB 이하의 음성 파일을 선택하세요.")
     audio = miniaudio.decode(raw, output_format=miniaudio.SampleFormat.FLOAT32, nchannels=1, sample_rate=16000)
+    if not 0 < len(audio.samples) <= 1800 * 16000:
+        raise ValueError("30분 이내의 음성을 선택하세요.")
     decoder = Model(model, print_progress=False, print_realtime=False, language='auto', n_threads=4)
-    return '\n'.join(s.text.strip() for s in decoder.transcribe(np.frombuffer(audio.samples, dtype=np.float32)))
+    return timed_segments(decoder.transcribe(np.frombuffer(audio.samples, dtype=np.float32)))
 
 
 def document(path):
     from docling.document_converter import DocumentConverter
     result = DocumentConverter().convert(Path(path), max_num_pages=250, max_file_size=100*1024**2)
+    if Path(path).suffix.lower() == '.pdf' and getattr(result.document, 'tables', None):
+        # The worker runs with -I. Never add the input directory or cwd to sys.path.
+        import runpy
+        module = Path(__file__).resolve().with_name('document_tables.py')
+        return runpy.run_path(str(module))['export_markdown'](result.document)
     return result.document.export_to_markdown()
 
 
@@ -58,12 +83,16 @@ def main():
     if action == 'mem0':
         text = json.dumps(retrieve(request['notes'], request['query']))
     elif action == 'whisper':
-        text = transcribe(request['path'], request['model'])
+        rows = transcribe(request['path'], request['model'])
+        text = 'WHISPER1\n' + json.dumps(dict(segments=rows, count=len(rows)), ensure_ascii=False)
     elif action == 'docling':
         text = document(request['path'])
     else:
         raise ValueError('Unknown local tool')
-    output.write_text(text, encoding='utf-8')
+    # Publish text only when the entire worker output is available.
+    temp = output.with_suffix('.partial')
+    temp.write_bytes(text.encode('utf-8'))
+    temp.replace(output)
 
 
 if __name__ == '__main__':

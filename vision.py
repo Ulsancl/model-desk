@@ -1,4 +1,4 @@
-"""One local screenshot per turn. Only the model runtime decodes pixels."""
+"""Local PNG/JPEG inputs, validated together. Cropping is explicit and optional."""
 from __future__ import annotations
 
 import base64
@@ -7,12 +7,13 @@ import re
 import struct
 
 MAX_BYTES = 6 * 1024**2
+MAX_IMAGES = 4
 MAX_SIDE = 8192
 MAX_PIXELS = 16_777_216
 _PNG = "data:image/png;base64,"
 _JPEG = "data:image/jpeg;base64,"
-_BAD = "이미지 형식을 확인하세요. PNG 또는 JPEG 한 장만 첨부할 수 있습니다."
-_SIZE = "이미지 용량은 6 MiB 이하여야 합니다."
+_BAD = "이미지 형식을 확인하세요. 현재 질문에 PNG·JPEG 최대 4장을 첨부할 수 있습니다."
+_SIZE = "이미지 전체 용량은 6 MiB 이하여야 합니다."
 
 
 def _dimensions(width, height):
@@ -50,7 +51,7 @@ def _png(raw):
             pixels += size
         elif tag == b"IEND":
             if pixels and not size and end + 4 == len(raw):
-                return
+                return w, h
             break
         pos = end + 4
     raise ValueError(_BAD)
@@ -76,7 +77,7 @@ def _jpeg(raw):
         pos += 1
         if marker == 0xd9:
             if scan and pos == len(raw):
-                return
+                return w, h
             break
         if marker < 0xc0 or 0xd0 <= marker <= 0xd8 or pos + 2 > len(raw):
             break
@@ -105,12 +106,7 @@ def _jpeg(raw):
     raise ValueError(_BAD)
 
 
-def validate(model: str, image: str | None) -> None:
-    """Reject URLs, files, other media types and oversized images before generation."""
-    if image is None or image == "":
-        return
-    if model not in ("qwen", "mistral"):
-        raise ValueError("Glimmer는 텍스트 전용입니다. 이미지를 제거하거나 Qwen4 또는 미스트랄을 선택하세요.")
+def _inspect(image):
     if not isinstance(image, str) or not image.startswith((_PNG, _JPEG)):
         raise ValueError(_BAD)
     prefix = _PNG if image.startswith(_PNG) else _JPEG
@@ -122,21 +118,85 @@ def validate(model: str, image: str | None) -> None:
         raise ValueError(_BAD) from None
     if len(raw) > MAX_BYTES:
         raise ValueError(_SIZE)
-    (_png if prefix == _PNG else _jpeg)(raw)
+    width, height = (_png if prefix == _PNG else _jpeg)(raw)
+    return raw, width, height
 
 
-def attach(model: str, messages: list[dict], image: str | None) -> list[dict]:
+def _photos(image):
+    if image is None or image == "":
+        return []
+    if isinstance(image, str):
+        return [image]
+    if not isinstance(image, list) or not 1 <= len(image) <= MAX_IMAGES:
+        raise ValueError(_BAD)
+    if not all(isinstance(item, str) and item for item in image):
+        raise ValueError(_BAD)
+    return image
+
+
+def image_count(image):
+    return len(_photos(image))
+
+
+def validate(model: str, image: str | list[str] | None) -> None:
+    photos = _photos(image)
+    if photos and model not in ("qwen", "mistral"):
+        raise ValueError("Glimmer는 텍스트 전용입니다. 이미지를 제거하거나 Qwen4 또는 미스트랄을 선택하세요.")
+    size = pixels = 0
+    for data in photos:
+        raw, width, height = _inspect(data)
+        size += len(raw)
+        pixels += width * height
+        if size > MAX_BYTES:
+            raise ValueError(_SIZE)
+        if pixels > MAX_PIXELS:
+            raise ValueError("여러 이미지의 총 픽셀 수는 16,777,216 이하여야 합니다.")
+
+
+def screenshot(image: str, box: list[int]) -> list[str]:
+    """Return a fresh 512px overview and a lossless detail. No filesystem or network input."""
+    from io import BytesIO
+    raw, width, height = _inspect(image)
+    if (not isinstance(box, (list, tuple)) or len(box) != 4 or any(type(n) is not int for n in box)
+            or not 0 <= box[0] < box[2] <= width or not 0 <= box[1] < box[3] <= height):
+        raise ValueError("선택 영역은 이미지 안의 왼쪽·위·오른쪽·아래 픽셀 좌표로 입력하세요.")
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ValueError("이 환경에는 이미지 자르기에 필요한 Pillow가 없습니다.") from None
+    try:
+        with Image.open(BytesIO(raw), formats=("PNG", "JPEG")) as src:
+            if src.size != (width, height) or getattr(src, "n_frames", 1) != 1:
+                raise ValueError(_BAD)
+            full = src.convert("RGBA")
+            full.info.clear()
+            detail = full.crop(tuple(box))
+            full.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            urls = []
+            for item in (full, detail):
+                stream = BytesIO()
+                item.save(stream, "PNG")
+                if stream.tell() > MAX_BYTES:
+                    raise ValueError(_SIZE)
+                urls.append(_PNG + base64.b64encode(stream.getbuffer()).decode("ascii"))
+    except (OSError, SyntaxError, Image.DecompressionBombError):
+        raise ValueError(_BAD) from None
+    validate("qwen", urls)
+    return urls
+
+
+def attach(model: str, messages: list[dict], image: str | list[str] | None) -> list[dict]:
     """Return a generation-only copy. Retain plain text in the caller's history."""
     validate(model, image)
     if not isinstance(messages, list) or not all(
             isinstance(m, dict) and isinstance(m.get("content"), str) for m in messages):
-        raise ValueError("이미지는 현재 질문에 한 장만 첨부할 수 있습니다.")
+        raise ValueError("이미지는 현재 질문에만 첨부할 수 있습니다.")
     result = [m.copy() for m in messages]
     if image:
         if not result or result[-1].get("role") != "user":
             raise ValueError("이미지와 함께 질문을 입력하세요.")
         result[-1]["content"] = [
-            {"type": "image_url", "image_url": {"url": image}},
+            *({"type": "image_url", "image_url": {"url": url}} for url in _photos(image)),
             {"type": "text", "text": result[-1]["content"]},
         ]
     return result
@@ -151,14 +211,19 @@ def has_image(model: str, messages: list[dict]) -> bool:
         content = message.get("content")
         if not isinstance(content, list):
             continue
-        if (i != len(messages) - 1 or message.get("role") != "user" or len(content) != 2
+        if (i != len(messages) - 1 or message.get("role") != "user" or not 2 <= len(content) <= MAX_IMAGES + 1
                 or not all(isinstance(part, dict) for part in content)):
             raise ValueError(_BAD)
-        photo, prompt = content
-        url = photo.get("image_url")
-        if (photo.get("type") != "image_url" or not isinstance(url, dict) or not url.get("url")
-                or prompt.get("type") != "text" or not isinstance(prompt.get("text"), str)):
+        prompt = content[-1]
+        if prompt.keys() != {"type", "text"} or prompt["type"] != "text" or not isinstance(prompt["text"], str):
             raise ValueError(_BAD)
-        validate(model, url["url"])
+        photos = []
+        for photo in content[:-1]:
+            url = photo.get("image_url")
+            if (photo.keys() != {"type", "image_url"} or photo["type"] != "image_url"
+                    or not isinstance(url, dict) or url.keys() != {"url"}):
+                raise ValueError(_BAD)
+            photos.append(url["url"])
+        validate(model, photos)
         found = True
     return found

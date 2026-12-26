@@ -2,13 +2,100 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 from pathlib import Path
 import queue
+import select
 import subprocess
 import sys
 import threading
+import time
+
+
+def _payload(messages, effort, max_tokens, native):
+    # Gufo2 Local.ask counts the same body it streams, minus the stream options.
+    if effort not in ("low", "medium", "high", "xhigh"):
+        raise ValueError("Glimmer 추론 강도를 확인하세요.")
+    if type(max_tokens) is not int or max_tokens < 0:
+        raise ValueError("출력 토큰 수는 0 이상의 정수여야 합니다.")
+    body = dict(model="local-glimmer", messages=messages, reasoning_effort=effort,
+                temperature=1.0 if native else 0.0, top_k=64 if native else 1,
+                top_p=0.95 if native else 1.0, min_p=0, seed=5501,
+                cache_prompt=True, cache_capture=True, cache_persist=False)
+    if max_tokens:
+        body["max_tokens"] = max_tokens
+    return body
+
+
+class CountInterrupted(RuntimeError):
+    """The engine did not finish the count response."""
+
+
+class _CountGuard:
+    """Let the socket watcher interrupt slow headers and bodies as well as idle waits."""
+
+    def __init__(self, cancel, seconds):
+        self.cancel = cancel
+        self.deadline = time.monotonic() + seconds
+
+    def is_set(self):
+        return ((self.cancel is not None and self.cancel.is_set())
+                or time.monotonic() >= self.deadline)
+
+
+def _count_request(worker, body, cancel):
+    """Only the already running worker's private loopback endpoint is eligible."""
+    from streaming import Cancelled, check_cancel, interruptible
+
+    check_cancel(cancel)
+    if worker.ready is not True or worker.proc.poll() is not None or not isinstance(worker.bench, dict):
+        return None
+    port, key = worker.bench.get("port"), worker.bench.get("api_key")
+    if (type(port) is not int or not 1 <= port <= 65535 or not isinstance(key, str)
+            or not key or not key.isascii() or not key.isprintable()):
+        return None
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    guard = _CountGuard(cancel, 10 if body is not None else 2)
+    try:
+        conn.connect()
+        with interruptible(conn.sock, guard):
+            if worker.ready is not True or worker.proc.poll() is not None:
+                return None
+            conn.request("GET" if body is None else "POST",
+                         "/slots" if body is None else "/v1/chat/completions/input_tokens",
+                         body=data, headers={"Content-Type": "application/json",
+                                             "Authorization": "Bearer " + key})
+            # Windows shutdown alone may not wake a blocking receive until the
+            # peer responds. Keep the wait for the first byte cancellable.
+            while not select.select([conn.sock], [], [], 0.05)[0]:
+                check_cancel(guard)
+            check_cancel(guard)
+            with conn.getresponse() as response:
+                check_cancel(guard)
+                if response.status in (408, 504):
+                    raise TimeoutError
+                if response.status != 200 or (response.length or 0) > 65536:
+                    return None
+                raw = response.read(65537)
+                check_cancel(guard)
+                if response.length:
+                    raise http.client.IncompleteRead(raw)
+                return json.loads(raw) if len(raw) <= 65536 else None
+    except (Cancelled, TimeoutError):
+        # A real user cancellation takes precedence over the local deadline.
+        check_cancel(cancel)
+        raise TimeoutError("Glimmer 사전 계수 시간 초과") from None
+    except (OSError, http.client.HTTPException):
+        check_cancel(cancel)
+        raise CountInterrupted("Glimmer 사전 계수 응답이 끊겼습니다. 잠시 후 다시 시도하세요.") from None
+    except (ValueError, RecursionError):
+        check_cancel(cancel)
+        return None
+    finally:
+        conn.close()
 
 
 def _send(pipe, data):
@@ -212,6 +299,46 @@ class GlimmerBridge:
             raise RuntimeError("Glimmer가 실행 중이 아닙니다.")
         return worker.bench.copy()
 
+    def input_tokens(self, messages, effort, max_tokens=0, native=False, *, cancel=None):
+        """Return only validated numeric metadata, never a session key or server text."""
+        from streaming import check_cancel
+
+        check_cancel(cancel)
+        if (not isinstance(messages, list) or not messages
+                or not all(isinstance(m, dict) and m.keys() == {"role", "content"}
+                           and isinstance(m["content"], str)
+                           and m.get("role") in ("system", "user", "assistant") for m in messages)
+                or type(native) is not bool):
+            return None
+        body = _payload(messages, effort, max_tokens, native)
+        if not self._requests.acquire(blocking=False):
+            return None
+        try:
+            worker = self._worker
+            if worker is None:
+                return None
+            result = _count_request(worker, body, cancel)
+            if not isinstance(result, dict) or "error" in result:
+                return None
+            total = result.get("input_tokens")
+            if type(total) is not int or total < 0:
+                return None
+            context = next((result[k] for k in ("context_length", "n_ctx", "max_model_len", "context_window")
+                            if type(result.get(k)) is int and result[k] > 0), None)
+            if context is None:
+                # Like glimmer.server, require the single active slot's real allocation.
+                slots = _count_request(worker, None, cancel)
+                if isinstance(slots, list) and len(slots) == 1 and isinstance(slots[0], dict):
+                    size = slots[0].get("n_ctx")
+                    if type(size) is int and size > 0:
+                        context = size
+            check_cancel(cancel)
+            if worker is self._worker and self.running():
+                return dict(input_tokens=total, context_length=context)
+            return None
+        finally:
+            self._requests.release()
+
     def chat(self, messages: list[dict], effort: str, max_tokens: int,
              native: bool = False, *, on_event=None, cancel=None) -> dict:
         # The isolated Glimmer interpreter only executes _worker. Validate
@@ -219,24 +346,13 @@ class GlimmerBridge:
         from vault import checked_metrics
         from streaming import check_cancel, stream_chat
 
-        if effort not in ("low", "medium", "high", "xhigh"):
-            raise ValueError("Glimmer 추론 강도를 확인하세요.")
-        if type(max_tokens) is not int or max_tokens < 0:
-            raise ValueError("출력 토큰 수는 0 이상의 정수여야 합니다.")
+        payload = _payload(messages, effort, max_tokens, native)
         check_cancel(cancel)
         with self._requests:
             worker = self._worker
             if worker is None or not worker.ready or worker.proc.poll() is not None:
                 raise RuntimeError("Glimmer가 실행 중이 아닙니다.")
             if on_event is not None or cancel is not None:
-                # Mirror app/glimmer.py Local.ask for the Gufo2 fast profile.
-                # The session stays owned by the isolated worker across requests.
-                payload = dict(model="local-glimmer", messages=messages, reasoning_effort=effort,
-                               temperature=1.0 if native else 0.0, top_k=64 if native else 1,
-                               top_p=0.95 if native else 1.0, min_p=0, seed=5501,
-                               cache_prompt=True, cache_capture=True, cache_persist=False)
-                if max_tokens:
-                    payload["max_tokens"] = max_tokens
                 return stream_chat(worker.bench["port"], payload, on_event=on_event,
                                    cancel=cancel, timeout=86400,
                                    headers={"Authorization": "Bearer " + worker.bench["api_key"]})
