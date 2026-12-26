@@ -136,7 +136,16 @@ async function studioAction(a,k){
  if(busy&&['connect-project','disconnect','review','apply','undo','test-run','repair'].includes(a))throw Error('진행 중인 작업이 끝나면 다시 시도하세요.');
  switch(a){
  case 'mode':mode=k;chooseEffort();draw();$('#question').focus({preventScroll:true});break;
- case 'cancel':if(busy?.id){await api('cancel',{id:busy.id});busy.cancelling=true;paintJob();}break;
+ case 'cancel':{
+  if(!busy?.id||busy.op!=='chat'||busy.cancelling)break;
+  const id=busy.id;
+  const current=()=>busy?.id===id&&busy.op==='chat'&&busy.active!==false&&!busy.saved;
+  if(!current())break;
+  try{await api('cancel',{id});}
+  catch(e){if(current())throw e;break;}
+  if(current()){busy.cancelling=true;paintJob();paintStream();}
+  break;
+ }
  case 'project':await projectDialog();break;
  case 'connect-project':{
   const path=$('#project-path').value.trim().replace(/^"|"$/g,'');

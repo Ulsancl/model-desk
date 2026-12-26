@@ -291,6 +291,7 @@ async function openThread(t){
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function run(op,req,existing){
  if(busy)throw Error('진행 중인 작업이 있습니다.');
+ const selectedAtStart=model;
  busy={op,...req,started:Date.now()};paintJob();
  let id;
  try{
@@ -335,7 +336,7 @@ async function run(op,req,existing){
     result={kind,title:tools[kind][0]+evaluator+' · '+date(Date.now()),body:job.result.text||'',audio:job.result.audio};
     showResult();
   }else{
-    if(op==='start'&&model!==req.model){model=req.model;chooseEffort();}
+    if(op==='start'&&model===selectedAtStart&&model!==req.model){model=req.model;chooseEffort();}
     toast(models[req.model].title+(op==='stop'?' 종료 완료':' 연결 완료'));
   }
  }catch(e){
