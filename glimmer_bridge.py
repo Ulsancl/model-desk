@@ -1,4 +1,4 @@
-"""Run an installed Glimmer Turbo in its own Python, using only private pipes."""
+"""Run an installed Glimmer Turbo in its own Python, using private pipes and loopback HTTP."""
 from __future__ import annotations
 
 import contextlib
@@ -50,7 +50,7 @@ def _answer(local, request, wire):
     try:
         stats, text, _ = local.ask(
             request["messages"], effort=request["effort"],
-            limit=request["max_tokens"], temp=1.0 if request["native"] else 0.0,
+            limit=request["max_tokens"] or None, temp=1.0 if request["native"] else 0.0,
             show=False,
         )
         if not isinstance(text, str) or not text.strip():
@@ -213,19 +213,33 @@ class GlimmerBridge:
         return worker.bench.copy()
 
     def chat(self, messages: list[dict], effort: str, max_tokens: int,
-             native: bool = False) -> dict:
+             native: bool = False, *, on_event=None, cancel=None) -> dict:
         # The isolated Glimmer interpreter only executes _worker. Validate
         # its telemetry in the center so the worker needs no app modules.
         from vault import checked_metrics
+        from streaming import check_cancel, stream_chat
 
         if effort not in ("low", "medium", "high", "xhigh"):
             raise ValueError("Glimmer 추론 강도를 확인하세요.")
-        if type(max_tokens) is not int or max_tokens < 1:
-            raise ValueError("출력 토큰 수는 양의 정수여야 합니다.")
+        if type(max_tokens) is not int or max_tokens < 0:
+            raise ValueError("출력 토큰 수는 0 이상의 정수여야 합니다.")
+        check_cancel(cancel)
         with self._requests:
             worker = self._worker
             if worker is None or not worker.ready or worker.proc.poll() is not None:
                 raise RuntimeError("Glimmer가 실행 중이 아닙니다.")
+            if on_event is not None or cancel is not None:
+                # Mirror app/glimmer.py Local.ask for the Gufo2 fast profile.
+                # The session stays owned by the isolated worker across requests.
+                payload = dict(model="local-glimmer", messages=messages, reasoning_effort=effort,
+                               temperature=1.0 if native else 0.0, top_k=64 if native else 1,
+                               top_p=0.95 if native else 1.0, min_p=0, seed=5501,
+                               cache_prompt=True, cache_capture=True, cache_persist=False)
+                if max_tokens:
+                    payload["max_tokens"] = max_tokens
+                return stream_chat(worker.bench["port"], payload, on_event=on_event,
+                                   cancel=cancel, timeout=86400,
+                                   headers={"Authorization": "Bearer " + worker.bench["api_key"]})
             try:
                 _send(worker.proc.stdin, {
                     "messages": messages, "effort": effort,

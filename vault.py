@@ -50,7 +50,7 @@ class Vault:
             # together. Older turns keep NULL for previously unrecorded data.
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(turns)')}
-            for name, kind in _PERFORMANCE.items():
+            for name, kind in {**_PERFORMANCE, 'details': 'TEXT', 'first_visible': 'REAL'}.items():
                 if name not in columns:
                     db.execute(f'ALTER TABLE turns ADD COLUMN {name} {kind}')
 
@@ -104,6 +104,10 @@ class Vault:
                 FROM materials WHERE instr(lower(title),lower(?)) OR instr(lower(body),lower(?))
                 ORDER BY id DESC LIMIT 500""", (search, search))]
 
+    def latest_turn(self):
+        with self.connection() as db:
+            return db.execute('SELECT MAX(id) FROM turns').fetchone()[0]
+
     def summary(self):
         with self.connection() as db:
             threads = [dict(i) for i in db.execute('SELECT * FROM threads ORDER BY updated DESC LIMIT 150')]
@@ -113,7 +117,7 @@ class Vault:
                 FROM turns GROUP BY model""")]
             logs = [dict(i) for i in db.execute("""
                 SELECT id,model,thread,seconds,prompt,completion,created,
-                       cached_tokens,draft_tokens,accepted_tokens,decode_rate
+                       cached_tokens,draft_tokens,accepted_tokens,decode_rate,first_visible
                 FROM turns ORDER BY id DESC LIMIT 100""")]
         return dict(materials=self.list_materials(), threads=threads, stats=stats, logs=logs)
 
@@ -123,10 +127,10 @@ class Vault:
         with self.connection() as db:
             if not db.execute('SELECT 1 FROM threads WHERE id=?', (int(thread),)).fetchone():
                 raise ValueError('대화를 찾을 수 없습니다.')
-            return [dict(t, sources=json.loads(t['sources'])) for t in db.execute(
+            return [dict(t, sources=json.loads(t['sources']), details=json.loads(t['details'] or '{}')) for t in db.execute(
                 'SELECT * FROM turns WHERE thread=? ORDER BY id', (int(thread),))]
 
-    def commit_turn(self, thread, model, question, sources, reply, seconds):
+    def commit_turn(self, thread, model, question, sources, reply, seconds, details=None, first_visible=None):
         now = time.time_ns() // 1000000
         metrics = checked_metrics(reply)
         with self.connection() as db:
@@ -137,11 +141,12 @@ class Vault:
                 db.execute('UPDATE threads SET updated=? WHERE id=?', (now, thread))
             db.execute("""INSERT INTO turns(
                           thread,model,question,sources,answer,seconds,prompt,completion,created,
-                          cached_tokens,draft_tokens,accepted_tokens,decode_rate)
+                          cached_tokens,draft_tokens,accepted_tokens,decode_rate,details,first_visible)
                           VALUES (:thread,:model,:question,:sources,:answer,:seconds,:prompt_tokens,
                                   :completion_tokens,:created,:cached_tokens,:draft_tokens,
-                                  :accepted_tokens,:decode_rate)""",
+                                  :accepted_tokens,:decode_rate,:details,:first_visible)""",
                        dict(thread=thread, model=model, question=question,
                             sources=json.dumps([{'id': x['id'], 'title': x['title']} for x in sources]),
-                            answer=reply['text'], seconds=seconds, created=now, **metrics))
+                            answer=reply['text'], seconds=seconds, created=now, **metrics,
+                            details=json.dumps(details or {},ensure_ascii=False), first_visible=first_visible))
         return {'thread': thread}

@@ -52,7 +52,9 @@ class DeskTests(unittest.TestCase):
             self.desk = center.Desk(self.root)
         self.addCleanup(self.desk.close)
 
-    def reply(self, name, messages, effort, max_tokens, native=False):
+    def reply(self, name, messages, effort, max_tokens, native=False, *, on_event=None, cancel=None):
+        if on_event:
+            on_event({'delta': '울산'})
         self.calls.append((name, messages, effort, max_tokens))
         return {"text": "울산", "prompt_tokens": 24, "completion_tokens": 2}
 

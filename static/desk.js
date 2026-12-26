@@ -89,13 +89,14 @@ function modelChoices(key='model'){
  return `<select id="${key}" aria-label="사용할 모델">${modelIds.map(k=>`<option value="${k}" ${k===model?'selected':''}>${models[k].title}</option>`).join('')}</select>`;
 }
 function composer(){
- return `<div class="composer">
+ return `<div class="composer">${modeStrip()}
  <div id="chips">${chipList()}</div>
- <textarea id="question" rows="3" aria-label="모델에게 보낼 메시지" placeholder="모델에 질문하거나 공유 자료를 첨부해 보세요.">${esc(draft)}</textarea>
+ <textarea id="question" rows="3" aria-label="모델에게 보낼 메시지" placeholder="${modes[mode][2]}">${esc(draft)}</textarea>
  <div class="compose-bar">
  ${btn('attach',icon('paperclip',18),'clip','','공유 자료 첨부')}
  <div class="select model-chooser ${model}"><i></i>${modelChoices()}${icon('chevron-down',14)}</div>
- <div class="select">${icon('brain',16)}<select aria-label="추론 강도" id="effort"><option value="high" ${effort==='high'?'selected':''}>높음</option><option value="low" ${effort==='low'?'selected':''}>낮음</option></select>${icon('chevron-down',14)}</div>
+ <div class="select">${icon('brain',16)}<select aria-label="추론 강도" id="effort">${strengthControl()}</select>${icon('chevron-down',14)}</div>
+ ${btn('profile',icon('sliders-horizontal',16)+'<span>'+(S.config.max_tokens?fmt(S.config.max_tokens)+' 토큰':'엔진 한도')+'</span>','profile','','생성 설정')}
  <span class="hint">Enter로 전송</span>${btn('send',icon('arrow-up',21),'send','','전송')}
  </div></div>`;
 }
@@ -116,10 +117,10 @@ function conversations(){
  <strong>${esc(S.threads.find(t=>t.id===thread)?.title||'새 대화')}</strong>
  ${thread?ib('delete-thread','trash-2','대화 삭제',thread):''}</div>
  <div class="messages">${turns.map((t,i)=>`<div class="ask"><div>${t.sources.map(s=>`<small>${icon('paperclip',14)} ${esc(s.title)}</small>`).join('')}<div class="bubble">${esc(t.question)}</div></div></div>
- <div class="answer"><div class="line-head ${t.model}"><i></i><b>${models[t.model].title}</b>${ib('copy-answer','copy','답변 복사',i)}${ib('save-answer','file-plus-2','자료함에 저장',i)}</div><div class="text">${esc(t.answer)}</div>
- <small class="muted">${fmt(t.seconds)}초 · 출력 ${fmt(t.completion)} 토큰</small></div>`).join('')||
+ <div class="answer"><div class="line-head ${t.model}"><i></i><b>${models[t.model].title}</b>${ib('copy-answer','copy','답변 복사',i)}${ib('save-answer','file-plus-2','자료함에 저장',i)}</div><div class="text">${answerText(t.answer)}</div>
+ ${turnDetails(t)}</div>`).join('')||
  (pending?'':'<div class="empty">'+icon('message-square',30)+'<h3>새 대화</h3><p>대화 중에도 모델을 변경할 수 있습니다.</p></div>')}
- ${pending?`<div class="ask"><div class="bubble">${esc(pending)}</div></div><div class="line-head">${icon('loader-circle')}답변을 기다리는 중…</div>`:''}</div>
+ ${pending?liveAnswer():''}</div>
  ${composer()}</div>`;
 }
 function libraryRows(list,select=false){
@@ -142,8 +143,8 @@ function stats(){
  return `<article class="box stat"><div class="line-head ${k}"><i></i>${models[k].title}</div><strong>${fmt(r.rate)} <small>토큰/초</small></strong><p>${r.n||0}건 · 평균 응답 ${fmt(r.seconds)}초</p></article>`}).join('')}</div>
  <p class="helper">제어센터에서 완료한 대화의 출력 토큰을 입력 처리와 추론이 포함된 전체 응답 시간으로 나눈 값입니다. 아래 생성 속도는 엔진이 보고한 초당 토큰 수입니다. 제공하지 않은 지표는 —로 표시합니다.</p>
  ${titleRow('최근 요청',btn('export',icon('download',16)+'CSV 저장','link'))}
- <div class="box scroll"><table><thead><tr><th>일시</th><th>모델</th><th>입력 토큰</th><th>출력 토큰</th><th>전체 시간</th><th>생성 속도</th><th>캐시 토큰</th><th>초안 채택률</th></tr></thead>
- <tbody>${S.logs.map(r=>`<tr><td>${date(r.created)}</td><td>${btn('thread',models[r.model].title,'link',r.thread)}</td><td>${fmt(r.prompt)}</td><td>${fmt(r.completion)}</td><td>${fmt(r.seconds)}초</td><td>${fmt(r.decode_rate)}</td><td>${fmt(r.cached_tokens)}</td><td>${accepted(r)}</td></tr>`).join('')}</tbody></table>
+ <div class="box scroll"><table><thead><tr><th>일시</th><th>모델</th><th>입력 토큰</th><th>출력 토큰</th><th>첫 응답</th><th>전체 시간</th><th>생성 속도</th><th>캐시 재사용</th><th>캐시 토큰</th><th>초안 채택률</th></tr></thead>
+ <tbody>${S.logs.map(r=>`<tr><td>${date(r.created)}</td><td>${btn('thread',models[r.model].title,'link',r.thread)}</td><td>${fmt(r.prompt)}</td><td>${fmt(r.completion)}</td><td>${r.first_visible==null?"—":r.first_visible.toFixed(2)+"초"}</td><td>${fmt(r.seconds)}초</td><td>${fmt(r.decode_rate)}</td><td>${percent(r.cached_tokens,r.prompt)}</td><td>${fmt(r.cached_tokens)}</td><td>${accepted(r)}</td></tr>`).join('')}</tbody></table>
  ${S.logs.length?'':'<div class="empty">첫 대화가 끝나면 여기에 기록됩니다.</div>'}</div>`;
 }
 function pathInput(key,val='',placeholder='',file=false){
@@ -153,18 +154,18 @@ function settings(){
  return `<div class="box form">${titleRow('모델 설치 경로',btn('reset-paths','기본 경로 불러오기','link'))}
  <p class="helper">기존 모델이 설치된 폴더를 선택하세요. 신뢰하는 설치본의 실행 파일과 스크립트만 사용하세요.</p>
  ${modelIds.map(k=>field(models[k].title+` <a target="_blank" rel="noreferrer" href="https://github.com/Ulsancl/${models[k].repo}">설치 안내 ↗</a>`,pathInput('cfg-'+k,S.config[k]),S.models[k].detail)).join('')}
- ${titleRow('생성 설정')}${field('최대 출력 토큰','<input id="max-tokens" type="number" min="128" max="131072" value="'+S.config.max_tokens+'">','추론과 본문을 합한 토큰 수입니다.')}
+ ${titleRow('생성 설정')}${field('최대 출력 토큰','<input id="max-tokens" type="number" min="0" max="131072" value="'+S.config.max_tokens+'">','0은 엔진의 남은 문맥까지 허용합니다. 128~131072로 제한할 수도 있습니다. 추론과 본문을 합한 수치입니다.')}
  <label class="check"><input id="native" type="checkbox" ${S.config.native?'checked':''}>Glimmer 기본 샘플링 사용 (온도 1, top_p 0.95, top_k 64)</label>
  <p class="helper">해제하면 Glimmer는 온도 0을 사용합니다. Qwen4와 미스트랄은 기존 모델별 설정을 유지합니다.</p>
  <div class="foot-row">${btn('save-settings','변경 사항 저장','primary')}</div></div>
  <div class="box form"><h2>로컬 데이터</h2><p class="helper">대화와 첨부 자료는 이 PC에 저장됩니다. 자료를 삭제해도 이미 생성된 답변은 남습니다.</p><code>${esc(S.directory)}</code></div>
- <div class="box form"><h2>실행 환경 진단</h2><p class="helper">모델별 설치 상태와 도구 실행 환경을 JSON으로 저장합니다. 대화와 자료 본문은 포함되지 않습니다.</p>${btn('diag',icon('download',16)+'진단 결과 저장','secondary')}</div>`;
+ <div class="box form"><h2>Model Desk 2.0 · 실행 환경 진단</h2><p class="helper">모델별 설치 상태와 도구 실행 환경을 JSON으로 저장합니다. 대화와 자료 본문은 포함되지 않습니다.</p>${btn('diag',icon('download',16)+'진단 결과 저장','secondary')}</div>`;
 }
 function draw(){
  chrome();
  const content={home,chat:conversations,library,stats,settings,tools:()=>toolGrid(true)};
  $('#content').innerHTML='<div id="job"></div>'+content[page]();
- paintJob();
+ paintJob();paintStream();
  const sc=$('.messages');if(sc)sc.scrollTop=sc.scrollHeight;
 }
 function go(to){
@@ -173,14 +174,19 @@ function go(to){
 }
 function paintJob(){
  if(!$('#job'))return;
- const name=busy?.op==='tool'?tools[busy.action][0]:({start:'모델 시작',stop:'모델 종료',chat:'응답 생성',evaluate:'질문 세트 평가'})[busy?.op];
- $('#job').innerHTML=busy?`<div class="job">${icon('loader-circle')} ${name} 진행 중 · ${Math.max(0,Math.round((Date.now()-busy.started)/1000))}초</div>`:
+ if(busy?.op==='chat'&&$('#job .cancel')){
+  $('#job .cancel').disabled=!!busy.cancelling;
+  $('#job .job').childNodes[1].nodeValue=' 응답 생성 진행 중 · '+Math.max(0,Math.round((Date.now()-busy.started)/1000))+'초';
+  return;
+ }
+ const name=busy?.op==='tool'?tools[busy.action][0]:({start:'모델 시작',stop:'모델 종료',chat:'응답 생성',test:'프로젝트 검사',evaluate:'질문 세트 평가'})[busy?.op];
+ $('#job').innerHTML=busy?`<div class="job">${icon('loader-circle')} ${name} 진행 중 · ${Math.max(0,Math.round((Date.now()-busy.started)/1000))}초${busy.op==='chat'?btn('cancel',icon('square',13)+(busy.cancelling?'중지 중':'생성 중지'),'cancel'):''}</div>`:
  (result?`<div class="job">${icon('check')} ${esc(result.title)} 완료 ${btn('result','결과 보기','link')}${ib('discard','x','닫기')}</div>`:'');
  document.querySelectorAll('[data-action=send],[data-action=start],[data-action=stop]').forEach(b=>b.disabled=!!busy);
 }
 function chooseSource(){
  modal('공유 자료 첨부',`<div class="shelf-head">${fileButton()}${btn('note',icon('plus',16)+'메모','secondary')}${btn('tool','문서 변환','secondary','kordoc')}</div>
- <p class="helper">선택한 자료는 해제할 때까지 질문마다 함께 보냅니다.</p>
+ <p class="helper">해제하면 새 질문의 첨부에서 빠집니다. 같은 대화에서는 이전에 첨부한 원문을 계속 참고합니다. 제외하려면 새 대화를 시작하세요.</p>
  <div id="choose-list">${libraryRows(S.materials,true)}</div>`,btn('close','완료','primary'));
 }
 function addNote(title='',body=''){
@@ -246,7 +252,12 @@ function setAttachment(id,select){
 }
 async function openThread(t){
  const data=await api('history',{thread:t});turns=data.turns;thread=t;
- if(turns.length)model=turns.at(-1).model;
+ if(turns.length){
+  const last=turns.at(-1);model=last.model;
+  project=last.details?.project||'';mode=last.details?.mode||'chat';
+  chooseEffort();effort=last.details?.effort||effort;
+  query='';qmd=general=serena=false;lastTest=null;
+ }
  ids=[...new Set((turns.at(-1)?.sources||[]).map(s=>s.id).filter(pk=>S.materials.some(m=>m.id===pk)))];
  draft='';go('chat');
 }
@@ -257,27 +268,47 @@ async function run(op,req,existing){
  let id;
  try{
   id=existing||(await api(op,req)).id;sessionStorage.task=id;closeModal();
-  if(op==='chat'){if(page==='home'){turns=[];thread=0;}pending=req.question||'응답 대기 중';draft='';go('chat');}
+  busy.id=id;
+  if(op==='chat'){
+   if(req.options?.web_query)query='';
+   thread=req.thread||0;
+   if(existing){
+    model=req.model;mode=req.mode||'chat';project=req.project||'';ids=req.ids||[];
+    chooseEffort();effort=req.effort||effort;
+    turns=thread?(await api('history',{thread})).turns:[];
+   }
+   if(!thread)turns=[];
+   pending=req.question||'응답 대기 중';liveText='';draft='';go('chat');
+  }
   if(page==='home')draw();
-  let job;
+  let job,cursor=0;
   do{
-    await sleep(450);
-    job=await api('job');
+    await sleep(op==='chat'?120:350);
+    job=await api('job',{id,cursor});
+    cursor=job.cursor;
+    if(op==='chat')liveText+=job.delta||'';
     if(job.id!==id)throw Error('다른 창의 작업이 시작되었습니다. 기록을 확인하세요.');
-    busy=job;paintJob();
+    busy=job;paintJob();paintStream();
   }while(job.active);
   pending='';await sync();
+  if(job.result.cancelled){
+   if(!draft)draft=req.question||'';
+   toast('응답을 중지했습니다. 미완성 답변은 저장하지 않았습니다.');return;
+  }
   if(job.result.error)throw Error(job.result.error);
   if(op==='chat'){
     thread=job.result.thread;turns=(await api('history',{thread})).turns;
     if(page!=='chat')toast('답변이 도착했습니다.');
+  }else if(op==='test'){
+    lastTest={...job.result,kind:req.kind,project:req.project};
+    showTest();
   }else if(op==='tool'||op==='evaluate'){
     const kind=op==='evaluate'?'evaluate':req.action;
     const evaluator=['bench','evaluate'].includes(kind)?' · '+models[req.model].title:'';
     result={kind,title:tools[kind][0]+evaluator+' · '+date(Date.now()),body:job.result.text};
     showResult();
   }else{
-    if(op==='start')model=req.model;
+    if(op==='start'&&model!==req.model){model=req.model;chooseEffort();}
     toast(models[req.model].title+(op==='stop'?' 종료 완료':' 연결 완료'));
   }
  }catch(e){
@@ -285,7 +316,7 @@ async function run(op,req,existing){
    else if(op==='chat'&&req.question&&!draft)draft=req.question;
    pending='';throw e;
  }finally{
-  busy=null;delete sessionStorage.task;
+  busy=null;liveText='';delete sessionStorage.task;
   if(page!=='settings')draw();else paintJob();
  }
 }
@@ -302,14 +333,17 @@ async function send(){
   if(!S.models[model].installed||S.models[model].external||S.models[model].loading||S.models[model].error)return modelInfo(model);
   if(!(await start(model)))return;
  }
- await run('chat',{model,thread:page==='home'?0:thread,ids:[...ids],effort,question:draft});
+ const options=chatOptions();
+ if(options.web_query&&!confirm('다음 검색어를 Wikipedia'+(options.web_general?'와 DuckDuckGo':'')+'에 전송할까요?\n'+options.web_query))return;
+ if(options.serena&&!confirm('Serena MCP를 실행할까요? 신뢰하는 프로젝트에서만 사용하세요. 처음에는 언어 서버와 도구 패키지를 내려받을 수 있습니다.'))return;
+ await run('chat',{model,mode,project,options,thread:page==='home'?0:thread,ids:[...ids],effort,question:draft});
 }
 async function handle(a,k){
  if(busy?.op==='chat'&&['new','thread','chat-with','talk','use-item','delete-thread'].includes(a))throw Error('응답이 완료된 후 대화를 변경할 수 있습니다.');
  switch(a){
  case 'toggle-menu':document.body.classList.toggle('show-menu');break;
  case 'nav':go(k);break;
- case 'new':thread=0;turns=[];draft='';ids=[];go('chat');$('#question').focus();break;
+ case 'new':query='';serena=qmd=general=false;thread=0;turns=[];draft='';ids=[];go('chat');$('#question').focus();break;
  case 'threads':modal('대화 목록',S.threads.map(t=>btn('thread',icon('message-square')+'<span>'+esc(t.title)+'</span>','recent',t.id)).join('')||'아직 대화가 없습니다.');break;
  case 'thread':await openThread(Number(k));break;
  case 'delete-thread':
@@ -321,8 +355,8 @@ async function handle(a,k){
    draw();break;
  }
  case 'chat-with':go('chat');break;
- case 'refresh':await sync();draw();toast('로컬 상태를 확인했습니다.');break;
- case 'talk':model=k;thread=0;turns=[];go('chat');$('#question').focus();break;
+ case 'refresh':await sync();if(thread&&page==='chat')turns=(await api('history',{thread})).turns;draw();toast('로컬 상태를 확인했습니다.');break;
+ case 'talk':model=k;chooseEffort();thread=0;turns=[];go('chat');$('#question').focus();break;
  case 'locate':case 'detail':modelInfo(k);break;
  case 'start':await start(k);break;
  case 'stop':if(confirm(models[k].title+' 모델을 종료할까요?'))await run('stop',{model:k});break;
@@ -349,6 +383,7 @@ async function handle(a,k){
     if(!args.ids.length||args.ids.length>20)throw Error('자료를 1~20개 선택하세요.');
   }
   if(k==='evaluate'){
+   if(!S.profiles[args.model].efforts.includes(args.effort))args.effort=S.profiles[args.model].default;
    const raw=$('#cases').value.trim();args.material=Number($('#context').value);
    try{args.cases=raw.startsWith('[')?JSON.parse(raw):raw.split(/\r?\n/).map(x=>JSON.parse(x));}
    catch(e){throw Error('문항 JSON 형식을 확인하세요.');}
@@ -376,8 +411,23 @@ async function handle(a,k){
   await api('config',config);closeModal();await sync();draw();
   toast(a==='save-path'&&!S.models[k].installed?S.models[k].detail:'설정을 저장했습니다.');break;
  }
- case 'export':saveAs('model-desk.csv','\ufeff시간,모델,입력 토큰,출력 토큰,초,생성 토큰/초,캐시 토큰,초안 토큰,채택 토큰\n'+S.logs.map(x=>[new Date(x.created).toISOString(),x.model,x.prompt,x.completion,x.seconds,x.decode_rate,x.cached_tokens,x.draft_tokens,x.accepted_tokens].join(',')).join('\n'));break;
+ case 'export':saveAs('model-desk.csv','\ufeff시간,모델,입력 토큰,출력 토큰,초,생성 토큰/초,캐시 토큰,초안 토큰,채택 토큰,첫 응답 초\n'+S.logs.map(x=>[new Date(x.created).toISOString(),x.model,x.prompt,x.completion,x.seconds,x.decode_rate,x.cached_tokens,x.draft_tokens,x.accepted_tokens,x.first_visible].join(',')).join('\n'));break;
+ case 'profile':{
+  const p=S.profiles[model];
+  modal('생성 설정 · '+models[model].title,`<div class="intro">온도 ${p.temperature} · top_p ${p.top_p} · top_k ${p.top_k} · min_p ${p.min_p}</div>`+
+    field('최대 출력 토큰','<input id="profile-limit" type="number" min="0" max="131072" value="'+S.config.max_tokens+'">','0이면 엔진의 남은 문맥까지 생성합니다. 세 모델의 웹과 터미널에 공통 적용됩니다.')+
+    toggle('profile-native','Glimmer 기본 샘플링 · 온도 1 사용',S.config.native)+
+    '<p class="helper">터미널 기본값을 선택하면 이 모델의 추론 강도와 출력 제한을 복원합니다. Glimmer는 정확 모드로 돌아갑니다.</p>',
+    btn('terminal-default','터미널 기본값','secondary')+btn('save-profile','저장','primary'));break;
+ }
+ case 'save-profile':case 'terminal-default':{
+  const reset=a==='terminal-default';
+  await api('config',{...S.config,max_tokens:reset?0:Number($('#profile-limit').value),native:reset&&model==='glimmer'?false:$('#profile-native').checked});
+  await sync();if(reset)effort=S.profiles[model].default;
+  closeModal();draw();toast('생성 설정을 저장했습니다.');break;
+ }
  case 'close':closeModal();break;
+ default:await studioAction(a,k);break;
  case 'quit':
   if(confirm('제어센터와 여기서 시작한 모델을 종료할까요?')){
     await api('quit');clearInterval(timer);document.body.innerHTML='<div class="empty"><h2>제어센터를 종료했습니다.</h2><p>이 탭을 닫아도 됩니다.</p></div>';
@@ -395,6 +445,7 @@ document.addEventListener('keydown',e=>{
 });
 document.addEventListener('input',async e=>{
  if(e.target.id==='question')draft=e.target.value;
+ if(e.target.id==='web-query')query=e.target.value;
  if(e.target.id==='find'){
   const q=filter=e.target.value;
   try{
@@ -406,7 +457,10 @@ document.addEventListener('input',async e=>{
 document.addEventListener('change',async e=>{
  try{
   const v=e.target.value;
-  if(e.target.id==='model'){model=v;$('.model-chooser').className='select model-chooser '+model;}
+  if(e.target.id==='model'){model=v;chooseEffort();draw();}
+  if(e.target.id==='general'){general=e.target.checked;draw();}
+  if(e.target.id==='qmd')qmd=e.target.checked;
+  if(e.target.id==='serena')serena=e.target.checked;
   if(e.target.id==='effort')effort=v;
   if(e.target.id==='case-file'){
     const f=e.target.files[0];if(!f)return;
@@ -430,6 +484,28 @@ const timer=setInterval(async()=>{
  checking=true;
  try{
   const status=await api('pulse');
+  if(busy)return;
+  if(status.latest!==(S.logs[0]?.id??null)&&!$('#modal').open){
+   const previous=thread;
+   const fresh=await api('state');
+   if(busy)return;
+   S=fresh;
+   if(page==='chat'&&thread&&S.logs[0]?.thread===thread){
+    const view=await api('history',{thread});
+    if(!busy&&previous===thread&&page==='chat'){
+     turns=view.turns;
+     const focus=document.activeElement?.id;
+     const selection=focus==='question'?[$('#question').selectionStart,$('#question').selectionEnd]:null;
+     draw();
+     if(selection){$('#question').focus();$('#question').setSelectionRange(...selection);}
+     toast('다른 창의 답변을 불러왔습니다.');
+    }
+   }else{
+    chrome();
+    if(page==='home')$('.models').innerHTML=cards();
+    if(page==='stats')draw();
+   }
+  }
   const changed=JSON.stringify(S.models)!==JSON.stringify(status.models);
   Object.assign(S,status);
   if(changed&&page==='home')$('.models').innerHTML=cards();
@@ -440,7 +516,7 @@ const timer=setInterval(async()=>{
 },8000);
 (async()=>{
  await sync();model=modelIds.find(k=>S.models[k].online)||modelIds.find(k=>S.models[k].installed)||'qwen';
- draw();
+ chooseEffort();draw();
  const current=await api('job');
  if(current.id&&(current.active||current.id===sessionStorage.task))await run(current.op,current,current.id);
 })().catch(warn);

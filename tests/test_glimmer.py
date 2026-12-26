@@ -158,7 +158,7 @@ class GlimmerBridgeTests(unittest.TestCase):
 
     def test_recoverable_request_errors(self):
         self.bridge.start(self.app)
-        for effort, limit in (("none", 10), ("high", 0), ("high", True)):
+        for effort, limit in (("none", 10), ("high", -1), ("high", True)):
             with self.assertRaises(ValueError):
                 self.bridge.chat([], effort, limit)
         with self.assertRaisesRegex(RuntimeError, "잘못") as failure:
@@ -167,6 +167,29 @@ class GlimmerBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "비어"):
             self.ask("empty")
         self.assertEqual(self.ask("again")["text"], "again / xhigh / 4096 / 0.0")
+
+    def test_uncapped_worker_and_private_stream_settings(self):
+        self.bridge.start(self.app)
+        messages = [{"role": "user", "content": "무제한"}]
+        plain = self.bridge.chat(messages, "low", 0)
+        self.assertIn("/ low / None / 0.0", plain["text"])
+        for sample, temp, top_p, k, limit in [(False, 0, 1, 1, 0), (True, 1, .95, 64, 512)]:
+            with patch("streaming.stream_chat", return_value={"text": "완료"}) as stream:
+                response = self.bridge.chat(messages, "medium", limit, sample, on_event=lambda _: None)
+                self.assertEqual(response["text"], "완료")
+                port, payload = stream.call_args.args
+                options = stream.call_args.kwargs
+                self.assertEqual(port, 12345)
+                self.assertEqual(options["headers"]["Authorization"], "Bearer temporary-key")
+                self.assertEqual(payload["model"], "local-glimmer")
+                self.assertEqual(payload["reasoning_effort"], "medium")
+                self.assertEqual((payload["temperature"], payload["top_p"], payload["top_k"]),
+                                 (temp, top_p, k))
+                self.assertEqual(payload["seed"], 5501)
+                self.assertTrue(payload["cache_capture"] and payload["cache_prompt"])
+                self.assertFalse(payload["cache_persist"])
+                self.assertEqual(payload.get("max_tokens"), limit or None)
+                self.assertNotIn("temporary-key", str(payload))
 
     def test_stop_interrupts_active_generation(self):
         self.bridge.start(self.app)

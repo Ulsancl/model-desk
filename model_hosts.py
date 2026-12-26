@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from vault import checked_metrics
+from streaming import check_cancel, interruptible, metrics, stream_chat
 
 _LOOPBACK = "127.0.0.1"
 _PORT = {"qwen": 18086, "mistral": 18284}
@@ -73,46 +73,48 @@ class _Loading(RuntimeError):
 
 
 def _request(model: str, route: str, body: dict | None = None, *,
-             timeout: float = 0.8, headers: dict | None = None):
+             timeout: float = 0.8, headers: dict | None = None, cancel=None):
     # No environment proxies, redirects, cookies, or caller-controlled destinations.
     # On Windows a refused TCP connection may otherwise take several seconds.
     conn = http.client.HTTPConnection(_LOOPBACK, _PORT[model], timeout=0.12)
     try:
         conn.connect()
         conn.sock.settimeout(timeout)
-        payload = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-        conn.request("GET" if payload is None else "POST", route, body=payload,
-                     headers={"Content-Type": "application/json", **(headers or {})})
-        res = conn.getresponse()
-        limit = 32 * 1024**2 if route == "/v1/chat/completions" else 1024**2
-        raw = res.read(limit + 1)
-        if len(raw) > limit:
-            raise RuntimeError("엔진 응답이 너무 큽니다.")
-        if res.status != 200:
-            try:
-                error = json.loads(raw)["error"]
-                if res.status == 503 and isinstance(error, dict) and error.get("code") == "loading":
-                    raise _Loading("모델을 불러오는 중")
-                reason = error["message"]
-            except (KeyError, TypeError, ValueError):
-                reason = res.reason
-            raise RuntimeError(f"엔진 HTTP {res.status} · {str(reason)[:240]}")
-        return json.loads(raw)
+        with interruptible(conn.sock, cancel):
+            payload = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+            conn.request("GET" if payload is None else "POST", route, body=payload,
+                         headers={"Content-Type": "application/json", **(headers or {})})
+            res = conn.getresponse()
+            limit = 32 * 1024**2 if route == "/v1/chat/completions" else 1024**2
+            raw = res.read(limit + 1)
+            if len(raw) > limit:
+                raise RuntimeError("엔진 응답이 너무 큽니다.")
+            if res.status != 200:
+                try:
+                    error = json.loads(raw)["error"]
+                    if res.status == 503 and isinstance(error, dict) and error.get("code") == "loading":
+                        raise _Loading("모델을 불러오는 중")
+                    reason = error["message"]
+                except (KeyError, TypeError, ValueError):
+                    reason = res.reason
+                raise RuntimeError(f"엔진 HTTP {res.status} · {str(reason)[:240]}")
+            return json.loads(raw)
     except (ValueError, http.client.HTTPException) as exc:
         raise RuntimeError("로컬 엔진의 응답 형식을 확인하세요.") from exc
     finally:
         conn.close()
 
 
-def _probe(model: str) -> dict:
+def _probe(model: str, cancel=None) -> dict:
+    options = {"cancel": cancel} if cancel is not None else {}
     if model == "mistral":
-        data = _request(model, "/lab/status")
+        data = _request(model, "/lab/status", **options)
         if (isinstance(data, dict) and data.get("service") == "nano-workbench-1"
                 and data.get("model") == _ALIAS[model]):
             return data
     else:
         try:
-            data = _request(model, "/v1/models")
+            data = _request(model, "/v1/models", **options)
         except _Loading:
             return {"ready": False}
         if isinstance(data, dict) and isinstance(data.get("data"), list) and any(
@@ -280,14 +282,16 @@ class Hosts:
             self._children.pop(model, None)
 
     def chat(self, model: str, messages: list[dict], effort: str, max_tokens: int,
-             native: bool = True) -> dict:
+             native: bool = True, *, on_event=None, cancel=None) -> dict:
         if model not in _PORT:
             raise ValueError("지원하지 않는 모델입니다.")
         levels = {"qwen": ("off", "low", "high", "xhigh"), "mistral": ("low", "high", "max")}
-        if effort not in levels[model] or type(max_tokens) is not int or max_tokens < 1:
+        if effort not in levels[model] or type(max_tokens) is not int or max_tokens < 0:
             raise ValueError("추론 강도와 출력 토큰 수를 확인하세요.")
         payload = dict(model=_ALIAS[model], messages=messages, stream=False,
-                       reasoning_effort=effort, max_tokens=max_tokens, **_SAMPLING[model])
+                       reasoning_effort=effort, **_SAMPLING[model])
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
         if not native:
             payload["temperature"] = 0
         with self._lock:
@@ -295,29 +299,36 @@ class Hosts:
                 raise RuntimeError("이미 답변을 생성 중입니다.")
             self._busy.add(model)
         try:
-            info = _probe(model)
+            check_cancel(cancel)
+            info = _probe(model, cancel)
             if info.get("ready") is not True:
                 raise RuntimeError(info.get("error") or "엔진이 아직 준비되지 않았습니다.")
+            if on_event is not None or cancel is not None:
+                # M5's web proxy uses these flags to propagate client disconnects
+                # even while Gufo is still preparing the prompt.
+                headers = {}
+                if model == "mistral":
+                    headers = {"X-Nano-Local": "1", "X-Nano-Mode": "fast",
+                               "X-M5-Cancel-Stream": "1"}
+                    # Only the M5 Code alias activates its short-prompt
+                    # disconnect monitor. It always forces HIGH and no cap.
+                    if (effort == "high" and not max_tokens and info.get("codeReady")
+                            and info.get("centerProfile") == "turbolong"):
+                        payload["model"] = "m5-code-high"
+                payload["return_progress"] = True
+                return stream_chat(_PORT[model], payload, on_event=on_event, cancel=cancel,
+                                   headers=headers)
             data = _request(model, "/v1/chat/completions", payload, timeout=21600)
             try:
                 choice = data["choices"][0]
                 text = choice["message"]["content"]
             except (KeyError, TypeError, IndexError) as exc:
                 raise RuntimeError("엔진의 답변 형식을 확인하세요.") from exc
+            if choice.get("finish_reason") not in (None,"stop"):
+                raise RuntimeError("생성이 완료되지 않았습니다. 출력 한도와 엔진 설정을 확인하세요.")
             if not isinstance(text, str) or not text.strip():
                 raise RuntimeError("답변이 비어 있습니다. 출력 토큰 수를 늘리거나 추론 강도를 낮춰 보세요.")
-            usage = data.get("usage")
-            usage = usage if isinstance(usage, dict) else {}
-            details = usage.get("prompt_tokens_details")
-            metrics = checked_metrics({
-                "completion_tokens": usage.get("completion_tokens"),
-                "prompt_tokens": usage.get("prompt_tokens"),
-                "cached_tokens": details.get("cached_tokens") if isinstance(details, dict) else None,
-                "draft_tokens": usage.get("draft_tokens"),
-                "accepted_tokens": usage.get("draft_tokens_accepted"),
-                "decode_rate": usage.get("completion_tokens_per_second"),
-            })
-            return dict(text=text.strip(), **metrics)
+            return dict(text=text.strip(), **metrics(data))
         except OSError as exc:
             raise RuntimeError(f"로컬 모델 서버에 연결할 수 없습니다. 포트 {_PORT[model]}") from exc
         finally:
