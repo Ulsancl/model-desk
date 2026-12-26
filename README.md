@@ -1,12 +1,30 @@
-# Model Desk 2.1 · 로컬 모델 통합 제어센터
+# Model Desk 2.2 · 로컬 모델 통합 제어센터
 
 **Windows 11 x64용** · Qwen4, Mistral 5 Nano, Glimmer 1.5 Turbo
 
-**[새 PC용 통합 설치 프로그램 받기 (.exe)](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-Setup-windows-x64.exe)** · [SHA-256](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-Setup-windows-x64.exe.sha256) · [전체 릴리스](https://github.com/Ulsancl/model-desk/releases)
+**[새 PC용 통합 설치 프로그램 받기 (.exe)](https://github.com/Ulsancl/model-desk/releases/download/v2.2.0/ModelDesk-Setup-windows-x64.exe)** · [SHA-256](https://github.com/Ulsancl/model-desk/releases/download/v2.2.0/ModelDesk-Setup-windows-x64.exe.sha256) · [전체 릴리스](https://github.com/Ulsancl/model-desk/releases)
 
-## 2.1에서 바로 써 보기
+## 2.2에서 바로 써 보기
 
-기존 2.0 사용자는 실행 중인 센터를 닫고 **[제어센터 ZIP](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-windows-x64.zip)**을 새 폴더에 푼 뒤 `Start.cmd`를 실행한다. 기존 계정의 모델 경로, 대화와 자료를 이어 쓴다. 통합 설치 EXE에서 세 모델의 체크를 해제한 뒤 **Model Desk만 설치**를 눌러도 된다.
+통합 설치 프로그램과 Windows 실행 ZIP에 **SearXNG가 포함**된다. 제어센터를 실행하면 검색 서버가 자동으로 시작된다. Docker, 별도 Python, 검색 API 키나 포트 설정은 필요 없다.
+
+기존 2.0·2.1 사용자는 실행 중인 센터를 닫고 **[제어센터 ZIP](https://github.com/Ulsancl/model-desk/releases/download/v2.2.0/ModelDesk-windows-x64.zip)**을 새 폴더에 푼 뒤 `Start.cmd`를 실행한다. 기존 계정의 모델 경로, 대화와 자료를 이어 쓴다. 통합 설치 EXE에서 세 모델의 체크를 해제한 뒤 **Model Desk만 설치**를 눌러도 된다.
+
+### 내장 웹 검색
+
+1. **환경설정 → 웹 검색**에서 **내장 SearXNG · 실행 중**을 확인할 수 있다. 시작하자마자 검색하면 서버가 준비될 때까지 기다린다.
+2. 웹 채팅의 **웹 검색**에서 검색어를 확인하고 전송한다. 터미널에서는 `/web --searxng 울산 오늘 날씨`로 검색을 준비하고 질문을 입력한다. 결과만 보고 싶을 때는 `/searxng 울산 오늘 날씨`를 쓴다.
+3. 제어센터의 **전원 버튼**으로 종료하면 내장 서버도 종료된다. 브라우저 탭만 닫으면 둘 다 계속 실행된다.
+
+![내장 검색 실행 상태와 기본 검색 서비스](docs/search-22.png)
+
+*테스트용 화면이다. 내장 서버는 이 PC에서만 접속 가능한 주소에 열리고 포트와 접속 키는 실행할 때마다 새로 정해진다.*
+
+처음 설치하면 SearXNG가 기본 검색 서비스다. 이전에 저장한 검색 서비스 선택은 유지된다. 이전 버전에서 기본값과 다른 로컬 서버 주소를 지정한 경우 해당 서버를 계속 사용한다. 내장 서버로 바꾸려면 **내장 SearXNG 사용 · Model Desk와 함께 시작**을 켜고 **기본 검색 서비스**에서 **SearXNG**를 선택한 뒤 **연동 설정 저장**을 누른다. [직접 관리하는 서버 사용법](examples/searxng/README.md)도 참고할 수 있다.
+
+제어센터를 켜는 것만으로 대화나 첨부 파일이 검색 엔진에 전송되지 않는다. 웹 검색을 요청하면 검색어가 여러 외부 검색 엔진에 전달되므로 개인정보는 검색어에서 제외한다. 웹 검색에는 인터넷이 필요하며 엔진별 접속 제한에 따라 결과가 달라질 수 있다. 검색을 사용할 수 없어도 로컬 채팅은 계속할 수 있다.
+
+### 웹과 터미널의 주요 기능
 
 ![Model Desk 2.1 명령어 자동완성과 채팅 예시](docs/chat-21.png)
 
@@ -30,11 +48,11 @@
 
 ### 추가 도구 7종
 
-웹 **도구함**과 `Terminal.cmd`에서 실행한다. 처음 사용할 때 필요한 패키지·모델을 받으며 인터넷 연결과 추가 공간이 필요하다. 통합 설치 용량에 선택 도구 캐시는 포함되지 않는다. 실행 환경은 ZIP의 uv와 Node.js를 이용한다. 문서, 음성, 기억은 로컬에서 처리한다. 도구 출력은 확인 후 자료함에 저장해 대화에 첨부할 수 있다.
+웹 **도구함**과 `Terminal.cmd`에서 실행한다. 내장 검색 외의 추가 도구는 처음 사용할 때 필요한 패키지·모델을 받으며 인터넷 연결과 추가 공간이 필요하다. 통합 설치 용량에 선택 도구 캐시는 포함되지 않는다. 실행 환경은 ZIP의 uv와 Node.js를 이용한다. 문서, 음성, 기억은 로컬에서 처리한다. 도구 출력은 확인 후 자료함에 저장해 대화에 첨부할 수 있다.
 
 | 도구 | 사용법과 범위 |
 |---|---|
-| [SearXNG](https://github.com/searxng/searxng) | [Docker Desktop으로 로컬 서버 시작](examples/searxng/README.md) 후 **환경설정**에서 주소를 지정한다. 기본값은 `http://127.0.0.1:8888`이다. `/searxng 검색어` 또는 `/web --searxng 검색어`를 사용한다. 서버는 검색어를 외부 검색 엔진에 전달할 수 있다. |
+| [SearXNG](https://github.com/searxng/searxng) | 제어센터가 자동 시작하고 관리한다. `/searxng 검색어` 또는 `/web --searxng 검색어`를 사용한다. |
 | [Crawl4AI](https://github.com/unclecode/crawl4ai) | `/crawl4ai https://www.python.org/`처럼 공개 페이지 본문을 읽는다. |
 | [Playwright MCP](https://github.com/microsoft/playwright-mcp) | `/playwright https://www.python.org/`로 페이지의 접근성 트리를 읽는다. Windows에서는 Edge가 필요하다. 로그인, 클릭과 양식 제출은 하지 않는다. 두 웹 읽기 도구 모두 2 MiB 이하 공개 HTTPS HTML만 허용한다. 스크립트로만 생성되는 본문은 누락될 수 있다. |
 | [Docling](https://github.com/docling-project/docling) | `/docling C:\AI\계약서.pdf`로 PDF·DOCX·XLSX·PPTX·이미지 등을 Markdown으로 변환한다. 입력 100 MiB, 250쪽, 출력 8 MiB 이내다. 문서 종류에 따라 추가 모델을 받는다. |
@@ -56,7 +74,7 @@
 
 ## 모델이 이미 설치되어 있을 때
 
-[제어센터만 받기 (.zip)](https://github.com/Ulsancl/model-desk/releases/download/v2.1.0/ModelDesk-windows-x64.zip)를 선택한다. GitHub에서 자동으로 만드는 소스 ZIP에는 실행용 런타임이 빠져 있다.
+[제어센터만 받기 (.zip)](https://github.com/Ulsancl/model-desk/releases/download/v2.2.0/ModelDesk-windows-x64.zip)를 선택한다. GitHub에서 자동으로 만드는 소스 ZIP에는 실행용 런타임이 빠져 있다.
 
 1. 배포판 ZIP을 `C:\AI`처럼 짧은 로컬 경로에 **모두 압축 해제**한다. `runtime`과 `static`은 그대로 둔다.
 2. **Start.cmd**를 더블클릭한다. 실행 창은 열어 둔다. 기본 브라우저가 열리지 않으면 같은 PC에서 [제어센터 열기](http://127.0.0.1:18943/)를 누른다.
@@ -64,7 +82,7 @@
 4. **모델 시작**을 누른다. 처음에는 하나만 실행한다. **빠른 대화**에서 모델을 골라 질문한다. Enter로 전송하고 Shift+Enter로 줄을 바꾼다.
 5. 사용이 끝나면 왼쪽 아래 **전원 버튼**으로 종료한다. 브라우저 탭만 닫으면 센터가 계속 실행된다. 실행 중인 작업이 끝난 뒤 종료한다.
 
-제어센터 전용 ZIP에 실행용 Python, Node.js와 npm, uv와 uvx가 들어 있다. 기존 설치본의 엔진·가중치·드라이버는 따로 필요하다. 선택한 도구의 패키지, 언어 서버, 임베딩 모델은 첫 실행 시 인터넷으로 내려받는다. 제어센터를 열거나 모델에 질문하는 데 클라우드 API 키는 필요 없다.
+제어센터 전용 ZIP에 SearXNG, 실행용 Python, Node.js와 npm, uv와 uvx가 들어 있다. 기존 설치본의 엔진·가중치·드라이버는 따로 필요하다. 선택한 도구의 패키지, 언어 서버, 임베딩 모델은 첫 실행 시 인터넷으로 내려받는다. 제어센터를 열거나 모델에 질문하는 데 클라우드 API 키는 필요 없다.
 
 ## 웹과 터미널 함께 쓰기
 
@@ -91,7 +109,7 @@
 | Mistral 5 Nano | HIGH | LOW, HIGH, MAX | 온도 1, top_p 1, min_p 0.005 |
 | Glimmer 1.5 | LOW | LOW, MEDIUM, HIGH, XHIGH | 정확 모드는 온도 0, top_k 1. 기본 샘플링을 켜면 온도 1, top_p 0.95, top_k 64. 시드 5501 |
 
-- 입력창 아래의 **생성 설정**에서 **터미널 기본값**을 누르면 선택한 모델의 기본 강도와 공통 출력 한도로 돌아간다. Glimmer 선택 시 정확 모드가 된다. 2.1 신규 설치의 기본 한도는 0이다. 1.0에서 저장한 8192 등의 값이 남아 있다면 여기서 바꿀 수 있다.
+- 입력창 아래의 **생성 설정**에서 **터미널 기본값**을 누르면 선택한 모델의 기본 강도와 공통 출력 한도로 돌아간다. Glimmer 선택 시 정확 모드가 된다. 2.2 신규 설치의 기본 한도는 0이다. 1.0에서 저장한 8192 등의 값이 남아 있다면 여기서 바꿀 수 있다.
 - 0은 출력 토큰 수를 따로 지정하지 않고 엔진의 남은 문맥에 맡긴다. 직접 지정할 때에는 추론과 본문을 합한 128~131072 토큰이다. 세 실행 프로필은 최대 1,048,576토큰 문맥을 목표로 한다. 실제 허용량은 모델, 이미 켜진 서버의 설정, 메모리, 대화·입력·출력 분량에 따라 달라진다. 센터의 별도 입력 용량 제한도 적용된다.
 - 답변이 작성되는 동안 웹에서 **생성 중지** 또는 터미널에서 **Ctrl+C**를 누른다. 중지한 답변은 대화에 저장하지 않는다. 엔진이 출력 한도 도달을 보고하면 잘린 답변으로 표시하고 수정안으로 채택하지 않는다. 엔진이 일괄 응답하면 본문도 한 번에 나타날 수 있다.
 - 중지 시 활성 HTTP 연결을 닫는다. M5 일반 경로의 짧은 요청은 다음 데이터 송신까지 백엔드가 계속 처리할 수 있다. 이미 실행한 검색·도구는 해당 호출이 끝날 때까지 걸릴 수 있다.
@@ -185,6 +203,6 @@
 
 Python 3.10 이상에서 `python center.py`로 실행할 수 있다. 모델 자동 시작은 Windows 기준이다. Python 표준 라이브러리 테스트는 `python -m unittest discover -s tests`로, Chromium과 Playwright가 준비된 경우 모의 모델 화면 테스트는 `python tests/check_browser.py`와 `python tests/check_studio.py`로 실행한다.
 
-2.1 웹 동작은 `python tests/check_desk3.py`로 검사한다. Windows ZIP과 EXE 빌드는 [빌드 안내](installer/README.md)를 참고한다.
+웹 동작과 내장 검색 상태 표시를 `python tests/check_desk3.py`로 검사한다. Windows ZIP과 EXE 빌드는 [빌드 안내](installer/README.md)를 참고한다.
 
 Linux에서 모의 모델 세 종류의 전환, 스트리밍, 취소, 웹과 터미널의 대화 공유, HTTP 보호, 파일 수정·검사·복원 과정을 확인했다. 실제 파일로 kordoc, QMD, Repomix, Serena를 확인했고 도구 평가는 모의 서버로 확인했다. Windows 8060S 실기, 실제 모델 3종 추론과 BGE 대형 가중치 추론은 검증하지 않았다.

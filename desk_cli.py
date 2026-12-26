@@ -155,7 +155,7 @@ class Terminal:
     def refresh(self):
         self.state = self.api("state")
         if "profiles" not in self.state:
-            raise RuntimeError("Model Desk 2.1 제어센터를 실행하세요.")
+            raise RuntimeError("Model Desk 2.2 제어센터를 실행하세요.")
 
     @property
     def profile(self):
@@ -191,6 +191,8 @@ class Terminal:
         prefs = self.state.get("prefs", {})
         if prefs:
             say("공통 기억 " + (str(len(self.state["memories"]))+"개" if prefs["memory"] else "사용 안 함"))
+        if self.state.get("search"):
+            say("웹 검색 · "+self.state["search"]["detail"])
         if self.image:
             say("다음 질문에 이미지 한 장 첨부")
         if self.web:
@@ -571,7 +573,7 @@ class Terminal:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="실행 중인 Model Desk 2.1에 연결합니다.")
+    parser = argparse.ArgumentParser(description="실행 중인 Model Desk 2.2에 연결합니다.")
     parser.add_argument("--port", type=int, default=18943)
     args = parser.parse_args()
     try:
@@ -579,7 +581,7 @@ def main():
     except (ValueError, RuntimeError) as exc:
         say(exc)
         return 1
-    say("Model Desk 2.1 · 웹과 대화를 공유합니다. /help 도움말 · /quit 종료")
+    say("Model Desk 2.2 · 웹과 대화를 공유합니다. /help 도움말 · /quit 종료")
     desk.status()
     read = reader(desk)
     while True:

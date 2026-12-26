@@ -11,7 +11,7 @@ import tempfile
 import uuid
 
 GIB = 1024**3
-DESK_VERSION = '2.1.0'
+DESK_VERSION = '2.2.0'
 DESK_SERIES = DESK_VERSION.rsplit('.', 1)[0]
 
 
@@ -202,8 +202,9 @@ def _windows_shortcuts(roots, selected):
             if not target.is_file():
                 warnings.append('바로가기 대상이 없습니다. '+str(target))
                 continue
-            old = roots['desk'].parent/'2.0.0'/target.name
-            if target.parent == roots['desk'] and old.is_file():
+            # A previous install or a custom shortcut may occupy the standard
+            # name even if the old executable has been moved or removed.
+            if target.parent == roots['desk']:
                 alternate = roots['desktop']/f'{name} {DESK_SERIES}.lnk'
                 if os.path.lexists(link) and not _current_link(link, target):
                     if os.path.lexists(alternate):

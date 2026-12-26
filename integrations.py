@@ -19,7 +19,7 @@ PACKAGES = {
     'docling': ('docling==2.159.2',),
 }
 ACTIONS = tuple(PACKAGES) + ('searxng', 'playwright', 'crawl4ai')
-PREFS = dict(memory=True, mem0=False, provider='auto', searxng='http://127.0.0.1:8888',
+PREFS = dict(managed_search=True, memory=True, mem0=False, provider='auto', searxng='http://127.0.0.1:8888',
              whisper='', piper='')
 PROVIDERS = ('auto', 'searxng', 'wiki', 'duckduckgo')
 _VOICE = 'ko_KR-kss-medium.onnx'
@@ -49,7 +49,7 @@ def preferences(previous, updates):
     from web_tools import endpoint
     values = {**previous, **updates}
     if (values.keys() != PREFS.keys() or values['provider'] not in PROVIDERS or
-            any(type(values[k]) is not bool for k in ('memory','mem0'))):
+            any(type(values[k]) is not bool for k in ('memory','mem0','managed_search'))):
         raise ValueError('기억과 검색 설정을 확인하세요.')
     values['searxng'] = endpoint(values['searxng'])
     for name,ext in (('whisper','.bin'),('piper','.onnx')):

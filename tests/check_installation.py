@@ -43,7 +43,12 @@ def check_server(roots):
         else:
             raise TimeoutError('No response')
         state = api('state')
-        assert state['version']=='2.1.0'
+        assert state['version']=='2.2.0'
+        if os.name=='nt':
+            from check_bundled_search import wait_ready
+            search_port = wait_ready(api)
+            assert state['prefs']['provider']=='searxng'
+            print('Auto-started the installed SearXNG worker',flush=True)
         assert state['prefs']['memory'] and not state['memories']
         pk = api('memory_save', text='새 PC 테스트')['id']
         assert api('state')['memories'][0]['text']=='새 PC 테스트'
@@ -64,6 +69,9 @@ def check_server(roots):
         print('Model Desk boot and detection:',list(status),flush=True)
         api('quit')
         assert proc.wait(timeout=20)==0
+        if os.name=='nt':
+            from check_bundled_search import assert_stopped
+            assert_stopped(search_port)
     finally:
         if proc.poll() is None:
             proc.terminate()

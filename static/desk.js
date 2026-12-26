@@ -23,7 +23,7 @@ const tools={
  bge:['근거 재정렬','BGE-M3 + Reranker','layers-3','sky','첨부 자료에서 관련 구절을 찾아 다시 정렬합니다.','uv 필요 · 처음 실행 시 가중치 약 4.5 GB와 CPU 실행 환경을 내려받습니다. 디스크 10 GB 이상 권장.'],
  bench:['도구 호출 평가','tool-eval-bench','flask-conical','mint','실행 중인 모델에 모의 도구 호출 시험을 진행합니다.','uvx 필요 · 실제 PC 조작 없이 short 시나리오를 실행합니다. 모델별 API의 도구 지원이 필요합니다.'],
  docling:['문서 구조 변환','Docling','file-stack','violet','문서의 표와 단락을 읽어 Markdown으로 변환합니다.','PDF, DOCX, XLSX, PPTX, PNG, JPG, MD, TXT, HTML, CSV · 최대 100 MiB. 처음 사용할 때 모델과 도구를 내려받습니다.'],
- searxng:['웹 검색','SearXNG','search','sky','로컬 검색 서버로 공개 웹 자료를 찾습니다.','환경설정에서 JSON 검색을 지원하는 SearXNG 서버를 지정하세요. 입력한 검색어가 외부 검색 엔진으로 전달될 수 있습니다.'],
+ searxng:['웹 검색','SearXNG','search','sky','이 PC에서 공개 웹 자료를 찾습니다.','검색을 누르면 입력한 검색어만 외부 검색 엔진에 전달됩니다.'],
  crawl4ai:['웹 원문 수집','Crawl4AI','text-search','mint','지정한 공개 페이지에서 읽을 수 있는 본문을 추출합니다.','공개 HTTPS 주소를 입력하세요. 웹사이트에 연결하며 첫 실행 시 도구를 내려받습니다.'],
  playwright:['웹페이지 읽기','Playwright','app-window','amber','브라우저로 공개 페이지를 열고 본문을 읽습니다.','공개 HTTPS 주소를 입력하세요. 신뢰하는 사이트만 여세요. 첫 실행 시 브라우저가 설치될 수 있습니다.'],
  whisper:['음성 받아쓰기','Whisper','audio-lines','mint','녹음한 음성 파일을 텍스트로 바꿉니다.','WAV, FLAC, MP3, OGG · 최대 100 MiB. 첫 실행 시 다국어 기본 모델을 내려받습니다. 환경설정에서 모델 경로를 지정할 수 있습니다.'],
@@ -67,8 +67,9 @@ function ram(){
  if(!m)return '';
  return `<div class="ram-label">${icon('memory-stick',17)} 메모리 <strong>${Math.round(m.used/m.total*100)}%</strong></div><progress value="${m.used}" max="${m.total}"></progress><small>${fmt(m.used)} / ${fmt(m.total)} GB 사용 중</small>`;
 }
+const deskVersion=()=>esc(S.version||'2.2.0');
 function chrome(){
- $('#rail').innerHTML=`<div class="brand"><img width="34" height="34" src="/mark.svg" alt="">Model Desk</div>
+ $('#rail').innerHTML=`<div class="brand"><img width="34" height="34" src="/mark.svg" alt=""><span>Model Desk<small>v${deskVersion()}</small></span></div>
  <nav>${nav('home','대시보드')}${nav('chat')}${nav('library')}${nav('tools')}${nav('stats')}</nav>
  <div class="recents"><div class="small-title">최근 대화 ${ib('new','square-pen','새 대화')}</div>
  ${S.threads.slice(0,6).map(x=>btn('thread',icon('message-square',15)+'<span>'+esc(x.title)+'</span>','recent'+(page==='chat'&&thread===x.id?' here':''),x.id)).join('')||'<span class="muted tiny">아직 대화가 없습니다.</span>'}</div>
@@ -116,7 +117,8 @@ function composer(){
 function toolGrid(all=false){
  return `<div class="tools ${all?'all':''}">${Object.entries(tools).slice(0,all?undefined:4).map(([k,[t,sub,ic,tone,desc]])=>{
   const st=S.tools[k.startsWith('qmd')?'qmd':k];
-  return btn('tool',`<span class="symbol ${tone}">${icon(ic,21)}</span><span class="tool-name"><b>${t}</b><small>${sub}</small></span>${icon('chevron-right',15)}${all?`<span class="tool-desc">${desc}</span><small class="tool-state">${esc(st?.detail||(k==='evaluate'?'기본 제공':'선택 도구 · 처음 실행할 때 설치'))}</small>`:''}`,'tool-card',k)
+  const state=k==='searxng'?searchView('tile'):esc(st?.detail||(k==='evaluate'?'기본 제공':'선택 도구 · 처음 실행할 때 설치'));
+  return btn('tool',`<span class="symbol ${tone}">${icon(ic,21)}</span><span class="tool-name"><b>${t}</b><small>${sub}</small></span>${icon('chevron-right',15)}${all?`<span class="tool-desc">${desc}</span><small class="tool-state">${state}</small>`:''}`,'tool-card',k)
  }).join('')}</div>`;
 }
 function home(){
@@ -173,11 +175,11 @@ function settings(){
  <div class="foot-row">${btn('save-settings','변경 사항 저장','primary')}</div></div>
  <div class="box form"><h2>로컬 데이터</h2><p class="helper">대화와 첨부 자료는 이 PC에 저장됩니다. 자료를 삭제해도 이미 생성된 답변은 남습니다.</p><code>${esc(S.directory)}</code></div>
  ${preferenceCards()}
- <div class="box form"><h2>Model Desk 2.1.0 · 실행 환경 진단</h2><p class="helper">모델별 설치 상태와 도구 실행 환경을 JSON으로 저장합니다. 대화와 자료 본문은 포함되지 않습니다.</p>${btn('diag',icon('download',16)+'진단 결과 저장','secondary')}</div>`;
+ <div class="box form"><h2>Model Desk ${deskVersion()} · 실행 환경 진단</h2><p class="helper">모델별 설치 상태와 도구 실행 환경을 JSON으로 저장합니다. 대화와 자료 본문은 포함되지 않습니다.</p>${btn('diag',icon('download',16)+'진단 결과 저장','secondary')}</div>`;
 }
 function draw(){
  hideSuggestions();chrome();
- const content={home,chat:conversations,library,stats,settings,tools:()=>`<div class="tools-intro">${titleRow('공통 도구',btn('integrations',icon('settings',15)+'연동 설정','link'))}<p>도구 결과를 자료함에 저장하거나 다음 질문에 첨부할 수 있습니다.</p></div>`+toolGrid(true)};
+ const content={home,chat:conversations,library,stats,settings,tools:()=>`<div class="tools-intro">${titleRow('공통 도구 <em>v'+deskVersion()+'</em>',btn('integrations',icon('settings',15)+'연동 설정','link'))}<p>도구 결과를 자료함에 저장하거나 다음 질문에 첨부할 수 있습니다.</p></div>`+toolGrid(true)};
  $('#content').innerHTML='<div id="job"></div>'+content[page]();
  paintJob();paintStream();
  const sc=$('.messages');if(sc)sc.scrollTop=sc.scrollHeight;
@@ -216,6 +218,7 @@ function modelInfo(k){
 function toolDialog(k,prefill=''){
  const [title,sub,,,desc,hint]=tools[k], availability=S.tools[k.startsWith('qmd')?'qmd':k];
  let form=`<p class="intro">${sub} · ${desc}</p>`;
+ if(k==='searxng')form+=searchView('panel');
  if(['crawl4ai','playwright'].includes(k))form+=field('공개 웹 주소','<input id="tool-url" type="url" placeholder="https://…" autocomplete="off">');
  if(k==='piper')form+=field('읽을 글 · 최대 1,500자','<textarea id="speech" rows="7" maxlength="1500">'+esc(prefill.slice(0,1500))+'</textarea>',prefill.length>1500?'답변에서 앞 1,500자만 가져왔습니다. 필요한 부분을 골라 주세요.':'');
  if(['whisper','docling'].includes(k))form+=field(k==='whisper'?'음성 파일':'문서 파일',pathInput('tool-path','','로컬 절대 경로',true));
@@ -235,8 +238,8 @@ function toolDialog(k,prefill=''){
  }
  form+=`<p class="helper">${hint}</p>`;
  if(['mem0','searxng','whisper','piper'].includes(k))form+=btn('integrations','연동 설정 열기 '+icon('arrow-up-right',14),'link');
- if(availability&&!availability.ready)form+='<div class="warning">'+esc(availability.detail)+'</div>';
- modal(title,form,foot('실행','run-tool',k));
+ if(k!=='searxng'&&availability&&!availability.ready)form+='<div class="warning">'+esc(availability.detail)+'</div>';
+ modal(title,form,foot(k==='searxng'?'검색':'실행','run-tool',k));
 }
 function showResult(){
  if(!result)return;
@@ -405,8 +408,11 @@ async function handle(a,k){
  case 'download':saveAs('material-'+k+'.md',$('.read').textContent);break;
  case 'tool':if(busy)throw Error('지금 진행 중인 작업이 있습니다.');toolDialog(k);break;
  case 'run-tool':{
+  if(k==='searxng'&&!$('#query').value.trim()){
+   $('#query').focus();throw Error('검색할 내용을 입력하세요.');
+  }
   if(result&&!confirm('이전 도구의 미저장 결과를 교체할까요?'))return;
-  const args={action:k,path:$('#tool-path')?.value.trim().replace(/^"|"$/g,''),ocr:!!$('#ocr')?.checked,query:$('#query')?.value,
+  const args={action:k,path:$('#tool-path')?.value.trim().replace(/^"|"$/g,''),ocr:!!$('#ocr')?.checked,query:$('#query')?.value.trim(),
    url:$('#tool-url')?.value.trim(),text:$('#speech')?.value,model:$('#eval-model')?.value,top_p:$('#top-p')?.value,effort};
   if(k==='bge'){
     args.ids=Array.from(document.querySelectorAll('.matcheck:checked'),e=>Number(e.value));
@@ -436,7 +442,7 @@ async function handle(a,k){
  case 'reset-paths':modelIds.forEach(m=>$('#cfg-'+m).value=S.defaults[m]);break;
  case 'diag':{
   const v=await api('state');
-  saveAs('model-desk-status.json',JSON.stringify({checked:new Date().toISOString(),windows:v.windows,memory:v.memory,models:v.models,tools:v.tools},null,2));break;
+  saveAs('model-desk-status.json',JSON.stringify({checked:new Date().toISOString(),windows:v.windows,memory:v.memory,models:v.models,tools:v.tools,search:v.search&&{managed:v.search.managed,status:v.search.status}},null,2));break;
  }
  case 'save-path':case 'save-settings':{
   const config={...S.config};
@@ -495,7 +501,12 @@ document.addEventListener('change',async e=>{
   const v=e.target.value;
   if(e.target.id==='model')switchModel(v);
   if(e.target.id==='picture-file'){const f=e.target.files[0];e.target.value='';if(f)await addPicture(f);}
-  if(e.target.id==='web-provider')provider=v;
+  if(e.target.id==='web-provider'){provider=v;paintSearch();}
+  if(e.target.id==='default-provider')e.target.nextElementSibling.textContent=providerHint(v);
+  if(e.target.id==='managed-search'){
+   $('#external-search').hidden=e.target.checked;
+   $('#searxng').disabled=e.target.checked;
+  }
   if(e.target.id==='qmd')qmd=e.target.checked;
   if(e.target.id==='serena')serena=e.target.checked;
   if(e.target.id==='effort')effort=v;
@@ -514,9 +525,11 @@ document.addEventListener('change',async e=>{
   }
  }catch(err){warn(err);}
 });
-let checking=false;
+let checking=false,lastPulse=Date.now();
 const timer=setInterval(async()=>{
  if(!S||checking)return;
+ if(S.search?.status!=='starting'&&Date.now()-lastPulse<7800)return;
+ lastPulse=Date.now();
  if(busy){paintJob();return;}
  checking=true;
  try{
@@ -544,13 +557,15 @@ const timer=setInterval(async()=>{
    }
   }
   const changed=JSON.stringify(S.models)!==JSON.stringify(status.models);
+  const serviceChanged=JSON.stringify(S.search)!==JSON.stringify(status.search);
   Object.assign(S,status);
+  if(serviceChanged)paintSearch();
   if(changed&&page==='home')$('.models').innerHTML=cards();
   if($('#ram'))$('#ram').innerHTML=ram();
   if($('.connected')?.classList.contains('off'))chrome();
  }catch{const el=$('.connected');if(el){el.textContent='연결 끊김';el.classList.add('off');}}
  finally{checking=false;}
-},8000);
+},2000);
 (async()=>{
  await sync();model=modelIds.find(k=>S.models[k].online)||modelIds.find(k=>S.models[k].installed)||'qwen';
  chooseEffort();draw();

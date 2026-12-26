@@ -21,7 +21,7 @@ TITLES = {'desk':'Model Desk '+system_info.DESK_SERIES, 'qwen':'Qwen4 · 35B', '
 FOLDERS = dict(desk='desk',qwen='atomic',mistral='fast',glimmer='glimmer')
 # Unpacked release sizes rounded up, in MiB. Also allow for cluster rounding and extraction.
 EXPANDED = {
-    'ModelDesk-windows-x64.zip': 240, 'qwen4-gufo-8060s-runtime.zip': 1550,
+    'ModelDesk-windows-x64.zip': 650, 'qwen4-gufo-8060s-runtime.zip': 1550,
     'qwen4-agent-tools.zip': 540, 'mistral-shared-agent-tools.zip': 500,
     'mistral-native-runtime.zip': 400, 'mistral-vulkan-engine.zip': 100,
     'glimmer-runtime.zip': 680, 'glimmer-stock-vulkan-engine.zip': 100,
@@ -67,7 +67,8 @@ def _remaining(item):
 
 def verify_desk(folder):
     names = ['Start.cmd','Terminal.cmd','center.py','desk_cli.py','static/index.html',
-             'runtime/python.exe','runtime/node/node.exe','runtime/uv/uv.exe']
+             'runtime/python.exe','runtime/node/node.exe','runtime/uv/uv.exe',
+             'search_worker.py','runtime/search/searx/__init__.py']
     for name in names:
         entry = inspect_path(folder/name)
         if not entry or not stat.S_ISREG(entry.st_mode) or not entry.st_size:

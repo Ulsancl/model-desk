@@ -107,6 +107,12 @@ def package(seed=None):
     raw = seed_bytes(seed)
     files = sources()
     files.update(terminal_files())
+    if __package__:
+        from . import package_search
+    else:
+        import package_search
+    for name, data in package_search.files().items():
+        files['ModelDesk/runtime/search/'+name] = data
     output = BytesIO()
     with ZipFile(BytesIO(raw)) as old, ZipFile(output, "w", compression=ZIP_STORED) as new:
         runtime = {f.filename: f for f in old.infolist()
@@ -116,7 +122,9 @@ def package(seed=None):
             info = ZipInfo(name, STAMP)
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            if name in runtime:
+            if name.startswith('ModelDesk/runtime/search/'):
+                new.writestr(info,files[name],compress_type=ZIP_DEFLATED,compresslevel=6)
+            elif name in runtime:
                 copy_runtime(new, info, raw, runtime[name])
             else:
                 new.writestr(info, files[name])

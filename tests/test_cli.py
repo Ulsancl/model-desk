@@ -167,7 +167,7 @@ class TerminalTest(unittest.TestCase):
                               "--port", str(self.port)], input="/help\n/quit\n", encoding="utf8",
                              capture_output=True, timeout=8)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("Model Desk 2.1", run.stdout)
+        self.assertIn("Model Desk 2.2", run.stdout)
         self.assertNotIn(self.client._key, run.stdout)
 
     def test_loopback_only_and_untrusted_control_codes(self):

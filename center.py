@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))  # Includes the isolated Windows embedded runtime.
 from guard import glimmer_missing, external_glimmer
 from vault import Vault
+from search_service import SearchService
 import conversation
 import vision
 from integrations import Integrations, PREFS, ACTIONS, preferences
@@ -79,7 +80,13 @@ class Desk:
         self.db = Vault(directory)
         self.tools = SharedTools(directory / 'tools')
         self.integrations = Integrations(directory / 'tools' / 'local')
-        self.prefs = self.db.prefs(PREFS)
+        self.search = SearchService(ROOT, directory/'tools'/'search')
+        saved = self.db.prefs({})
+        self.prefs = {**PREFS, **saved}
+        if 'managed_search' not in saved and self.prefs['searxng'] != PREFS['searxng']:
+            self.prefs['managed_search'] = False
+        if 'provider' not in saved and self.search.available():
+            self.prefs['provider'] = 'searxng'
         self.hosts = Hosts()
         self.glimmer = GlimmerBridge()
         self.projects = Projects(directory / 'projects')
@@ -256,7 +263,12 @@ class Desk:
         budget(messages)
         check_cancel(cancel)
         # The endpoint is taken exclusively from validated local settings.
-        options = dict(options, searxng=self.prefs['searxng'])
+        address = self.prefs['searxng']
+        if options.get('provider')=='searxng' and (options.get('web_query') or '').strip():
+            if self.search.view()['status']=='starting':
+                emit({'step':'내장 SearXNG 준비 중'})
+            address = self.search.endpoint(cancel)
+        options = dict(options, searxng=address)
         tools = AutoTools(self.tools,self.projects).run(mode,question,project,sources,options,
                                                         on_event=emit,cancel=cancel)
         extra = [tools['context']]
@@ -321,7 +333,10 @@ class Desk:
     def run_tool(self, req):
         name = req['action']
         if name in ACTIONS:
-            return self.integrations.run(req,self.prefs,self.db.memories(),self.cancel)
+            prefs = self.prefs
+            if name == 'searxng':
+                prefs = dict(prefs,searxng=self.search.endpoint(self.cancel))
+            return self.integrations.run(req,prefs,self.db.memories(),self.cancel)
         if name not in TOOLS:
             raise ValueError('지원하지 않는 도구입니다.')
         args = {k:req[k] for k in ('path','query','model','top_p','ocr') if k in req}
@@ -428,11 +443,12 @@ class Desk:
                 index = ''
             return dict(**self.db.summary(), models=self.all_status(), config=self.cfg, index=index,
                         tools=self.tools.status(), windows=os.name=='nt', memory=memory(),
-                        directory=str(self.db.path.parent), defaults=self.initial, version='2.1.0',
+                        directory=str(self.db.path.parent), defaults=self.initial, version='2.2.0', search=self.search.view(),
                         prefs=self.prefs, memories=self.db.memories(),
                         profiles=profiles(self.cfg['native']))
         if op == 'pulse':
-            return {'models':self.all_status(), 'memory':memory(), 'latest':self.db.latest_turn()}
+            return {'models':self.all_status(), 'memory':memory(), 'latest':self.db.latest_turn(),
+                    'search':self.search.view()}
         if op == 'job':
             with self.lock:
                 if not self.job:
@@ -477,6 +493,7 @@ class Desk:
                 raise ValueError('진행 중인 작업이 끝난 뒤 다시 시도하세요.')
             if op == 'prefs':
                 self.prefs = self.db.prefs(PREFS,preferences(self.prefs,req))
+                self.search.configure(self.prefs)
                 return self.prefs
             if op == 'memory_save':
                 return self.db.save_memory(req['text'],req.get('id'))
@@ -515,6 +532,7 @@ class Desk:
     def close(self):
         self.closing=True
         self.cancel.set()
+        self.search.close()
         for model in MODELS:
             try:
                 if self.status(model)['owned']:
@@ -604,6 +622,7 @@ def main():
         http = make_server(desk,args.port)
     except OSError:
         sys.exit(f'포트 {args.port} 사용 중입니다. 실행 중인 모델 데스크 창을 확인해 주세요.')
+    desk.search.configure(desk.prefs)
     url = f'http://127.0.0.1:{http.server_port}/'
     print('Model Desk   ', url, '\n사용 중에는 창을 열어 두세요. 종료하려면 제어센터의 전원 버튼을 누르세요.', flush=True)
     if not args.no_open:

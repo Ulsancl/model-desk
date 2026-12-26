@@ -21,6 +21,7 @@ class UpgradeTests(unittest.TestCase):
         self.roots = system_info.directories(home, home/'Local', home/'Docs', home/'Desktop')
         self.app = self.roots['desk']
         self.old = self.app.parent / '2.0.0'
+        self.previous = self.app.parent / '2.1.0'
         self.desktop = self.roots['desktop']
         self.desktop.mkdir(parents=True)
         self.launchers = {'Model Desk': 'Start.cmd', 'Model Desk Terminal': 'Terminal.cmd'}
@@ -45,8 +46,9 @@ class UpgradeTests(unittest.TestCase):
 
     def test_fresh_install_uses_standard_names_on_first_and_second_run(self):
         self.setup_launchers(self.app)
-        self.assertEqual(self.app, self.roots['local'] / 'Programs/ModelDesk/2.1.0')
-        self.assertEqual(engine.TITLES['desk'], 'Model Desk 2.1')
+        self.assertEqual(self.app, self.roots['local'] / 'Programs/ModelDesk/2.2.0')
+        self.assertEqual(engine.TITLES['desk'], 'Model Desk 2.2')
+        self.assertEqual(engine.EXPANDED['ModelDesk-windows-x64.zip'], 650)
         self.assertEqual(self.install_links([]), [])
         self.assertFalse(self.links())
         for _ in range(2):
@@ -59,23 +61,42 @@ class UpgradeTests(unittest.TestCase):
         self.shell_link(self.desktop/'Model Desk.lnk', self.old/'Start.cmd')
         notices = self.install_links()
         self.assertEqual(len(notices), 1)
-        self.assertIn('Model Desk 2.1', notices[0])
+        self.assertIn('Model Desk 2.2', notices[0])
         self.assertFalse(self.install_links())
         self.assertEqual(self.links(), {
             'Model Desk': str(self.old/'Start.cmd'),
-            'Model Desk 2.1': str(self.app/'Start.cmd'),
+            'Model Desk 2.2': str(self.app/'Start.cmd'),
             'Model Desk Terminal': str(self.app/'Terminal.cmd'),
         })
-        # Removing the obsolete link should not create two launchers for 2.1.
+        # Removing the obsolete link should not create two launchers for 2.2.
         (self.desktop/'Model Desk.lnk').unlink()
         self.assertFalse(self.install_links())
         self.assertNotIn('Model Desk', self.links())
 
+    def test_upgrade_from_21_preserves_both_original_links(self):
+        self.setup_launchers(self.app)
+        self.setup_launchers(self.previous)
+        for name, cmd in self.launchers.items():
+            self.shell_link(self.desktop/(name+'.lnk'), self.previous/cmd)
+        expected = self.links()
+        expected.update({name+' 2.2': str(self.app/cmd) for name, cmd in self.launchers.items()})
+        self.assertEqual(len(self.install_links()), 2)
+        self.assertEqual(self.links(), expected)
+        self.assertFalse(self.install_links())
+        self.assertEqual(self.links(), expected)
+
+    def test_old_link_survives_even_if_previous_folder_was_removed(self):
+        self.setup_launchers(self.app)
+        self.shell_link(self.desktop/'Model Desk.lnk', self.previous/'Start.cmd')
+        self.assertEqual(len(self.install_links()), 1)
+        self.assertEqual(self.links()['Model Desk'], str(self.previous/'Start.cmd'))
+        self.assertEqual(self.links()['Model Desk 2.2'], str(self.app/'Start.cmd'))
+
     def test_custom_links_never_replaced(self):
         self.setup_launchers(self.app)
         self.setup_launchers(self.old)
-        for name in ['Model Desk', 'Model Desk 2.1', 'Model Desk Terminal',
-                     'Model Desk Terminal 2.1', 'Other']:
+        for name in ['Model Desk', 'Model Desk 2.2', 'Model Desk Terminal',
+                     'Model Desk Terminal 2.2', 'Other']:
             self.shell_link(self.desktop/(name+'.lnk'), Path('custom')/name)
         before = self.links()
         notices = self.install_links()
@@ -84,8 +105,10 @@ class UpgradeTests(unittest.TestCase):
 
     def test_cached_desk_only_upgrade_preserves_models_and_logs_shortcut_guidance(self):
         self.setup_launchers(self.old)
+        self.setup_launchers(self.previous)
         for name, cmd in self.launchers.items():
             self.shell_link(self.desktop/(name+'.lnk'), self.old/cmd)
+            self.shell_link(self.desktop/(name+' 2.1.lnk'), self.previous/cmd)
         protected = [self.roots[k]/'settings.json' for k in ('fast', 'glimmer', 'atomic')]
         for item in protected:
             item.parent.mkdir(parents=True)
@@ -104,8 +127,9 @@ class UpgradeTests(unittest.TestCase):
         blob = io.BytesIO()
         with ZipFile(blob, 'w') as z:
             for filename in ('Start.cmd','Terminal.cmd','center.py','desk_cli.py','static/index.html',
-                             'runtime/python.exe','runtime/node/node.exe','runtime/uv/uv.exe'):
-                z.writestr('ModelDesk/'+filename, b'2.1.0')
+                             'runtime/python.exe','runtime/node/node.exe','runtime/uv/uv.exe',
+                             'search_worker.py','runtime/search/searx/__init__.py'):
+                z.writestr('ModelDesk/'+filename, b'2.2.0')
         data = blob.getvalue()
         spec = dict(engine.VERSIONS['desk'], size=len(data), sha256=hashlib.sha256(data).hexdigest())
         cache = self.roots['cache']/'packages'/spec['sha256']
@@ -127,23 +151,40 @@ class UpgradeTests(unittest.TestCase):
             configure.assert_not_called()
         for name, cmd in self.launchers.items():
             self.assertEqual(self.links()[name], str(self.old/cmd))
-            self.assertEqual(self.links()[name+' 2.1'], str(self.app/cmd))
-            self.assertIn(name+' 2.1', app.log.read_text(encoding='utf-8'))
+            self.assertEqual(self.links()[name+' 2.1'], str(self.previous/cmd))
+            self.assertEqual((self.previous/cmd).read_bytes(), b'2.1.0')
+            self.assertEqual(self.links()[name+' 2.2'], str(self.app/cmd))
+            self.assertIn(name+' 2.2', app.log.read_text(encoding='utf-8'))
             self.assertEqual((self.old/cmd).read_bytes(), b'2.0.0')
-        self.assertEqual(len(self.links()), 4)
+        self.assertEqual(len(self.links()), 6)
+        for rel in ('search_worker.py', 'runtime/search/searx/__init__.py'):
+            with self.subTest(rel=rel):
+                path = self.app / rel
+                self.assertEqual(path.read_bytes(), b'2.2.0')
+                path.unlink()
+                with self.assertRaises(ValueError) as problem:
+                    engine.verify_desk(self.app)
+                self.assertIn(rel, str(problem.exception))
+                path.touch()
+                with self.assertRaises(ValueError):
+                    engine.verify_desk(self.app)
+                path.write_bytes(b'2.2.0')
         self.assertTrue(all(item.read_bytes() == b'custom' for item in protected))
 
     @unittest.skipUnless(os.name == 'nt', 'Native Windows shell link round trip')
     def test_native_old_and_new_shortcuts(self):
         self.setup_launchers(self.app)
         self.setup_launchers(self.old)
+        self.setup_launchers(self.previous)
         for name, cmd in self.launchers.items():
             system_info._new_link(self.desktop/(name+'.lnk'), self.old/cmd)
+            system_info._new_link(self.desktop/(name+' 2.1.lnk'), self.previous/cmd)
         self.assertEqual(len(system_info.shortcuts(self.roots, ['desk'])), 2)
         self.assertFalse(system_info.shortcuts(self.roots, ['desk']))
         for name, cmd in self.launchers.items():
             self.assertTrue(system_info._current_link(self.desktop/(name+'.lnk'), self.old/cmd))
-            self.assertTrue(system_info._current_link(self.desktop/(name+' 2.1.lnk'), self.app/cmd))
+            self.assertTrue(system_info._current_link(self.desktop/(name+' 2.1.lnk'), self.previous/cmd))
+            self.assertTrue(system_info._current_link(self.desktop/(name+' 2.2.lnk'), self.app/cmd))
 
 
 if __name__ == '__main__':

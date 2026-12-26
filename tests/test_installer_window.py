@@ -72,6 +72,28 @@ class WindowTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(self.view.state, state)
 
+    def visible_text(self):
+        def labels(parent):
+            for widget in parent.winfo_children():
+                if widget.winfo_class() == 'Label' and widget.winfo_ismapped():
+                    yield widget['text']
+                yield from labels(widget)
+        self.root.update_idletasks()
+        return "\n".join(labels(self.view.body))
+
+    def test_search_is_included_even_when_no_models_are_selected(self):
+        self.show()
+        self.assertEqual(self.root.title(), "Model Desk 2.2 설치")
+        for value in self.view.checked.values():
+            value.set(False)
+        self.view.replan()
+        self.wait_for("ready")
+        self.assertEqual(self.view.selected, ["desk"])
+        self.assertEqual(self.view.action["text"], "Model Desk만 설치")
+        self.assertIn("SearXNG 검색 포함", self.visible_text())
+        self.assertIn("앱과 함께 자동 실행", self.visible_text())
+        self.view.close()
+
     def test_compact_selection_consent_and_storage_errors(self):
         self.engine.warnings = ["호환성 확인 필요"]
         self.show()
@@ -110,6 +132,7 @@ class WindowTests(unittest.TestCase):
         view.action.invoke()
         self.wait_for("done")
         self.assertFalse(self.engine.launched)
+        self.assertIn("SearXNG 검색은 별도 설치 없이", self.visible_text())
         view.action.invoke()
         self.assertTrue(self.engine.launched)
         self.assertEqual([ids for ids, _ in self.engine.installs], [view.selected] * 3)

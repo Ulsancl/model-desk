@@ -164,9 +164,11 @@ async function studioAction(a,k){
 // Draft-only controls. Images are deliberately kept out of browser storage.
 let picture=null, loadingImage=0, files=[], editing=null, compact=false, contextInfo=null;
 let web=false, provider='', treeCache=null;
-const providers={auto:'자동 선택',wiki:'Wikipedia',duckduckgo:'DuckDuckGo',searxng:'SearXNG'};
+const providers={searxng:'SearXNG',auto:'자동 선택',wiki:'Wikipedia',duckduckgo:'DuckDuckGo'};
 const chosenProvider=()=>provider||S.prefs?.provider||'auto';
-const providerLabel=k=>k==='auto'?'DuckDuckGo, Bing, Wikipedia 중 응답 가능한 서비스':providers[k];
+const providerLabel=k=>k==='auto'?'DuckDuckGo, Bing, Wikipedia 중 응답 가능한 서비스':k==='searxng'?'SearXNG를 통해 외부 검색 엔진':providers[k];
+const providerHint=k=>k==='searxng'?'SearXNG가 여러 검색 엔진의 결과를 모아서 보여줍니다.':
+ k==='auto'?'DuckDuckGo, Bing, Wikipedia 순으로 검색합니다.':providers[k]+'에 검색어를 직접 보냅니다.';
 const providerOptions=k=>Object.entries(providers).map(([id,label])=>`<option value="${id}" ${id===k?'selected':''}>${label}</option>`).join('');
 const webEnabled=()=>mode==='research'||web;
 const visibleTurns=()=>editing&&pending?turns.slice(0,editing.index):turns;
@@ -211,10 +213,44 @@ function switchModel(next){
  if(picture&&model==='glimmer')toast('Glimmer는 이미지를 읽을 수 없습니다. 이미지 첨부를 해제하세요.',true);
  else if(hasHistory())toast(models[model].title+'에서 같은 대화를 이어갑니다.');
 }
+// Read-only status surfaces share the same server snapshot. Never probe a search URL here.
+const searchLabels={ready:'실행 중',starting:'시작 중',external:'기존 서버 사용',missing:'미포함',error:'실행 오류'};
+function searchMarkup(scope){
+ const info=S.search||{};
+ const status=Object.hasOwn(searchLabels,info.status)?info.status:'starting';
+ const managed=info.managed??(S.prefs?.managed_search!==false);
+ const label=searchLabels[status];
+ const title=managed?'내장 SearXNG':'SearXNG';
+ const issue=status==='error'||status==='missing';
+ const detail=info.detail||'';
+ const explain=detail&&detail!==title+' '+label&&detail!=='기존 로컬 서버 사용';
+ const badge=`<span class="search-badge ${status}" title="${esc(detail)}"><i></i>${scope==='panel'?'':managed?'내장 서버 · ':''}${label}</span>`;
+ if(scope==='chat'&&chosenProvider()!=='searxng')return '';
+ if(scope==='chat')return badge+(issue?btn('integrations','검색 설정','link'):'');
+ if(scope==='tile')return badge;
+ return `<span class="search-panel">
+  <span class="symbol sky">${icon('server',20)}</span>
+  <span class="search-service"><b>${title}</b>${badge}
+   ${explain?`<small>${esc(detail)}</small>`:''}
+   ${info.endpoint&&!detail.includes(info.endpoint)?`<code>${esc(info.endpoint)}</code>`:''}</span>
+  ${ib('refresh-search','refresh-cw','검색 서버 상태 새로고침')}</span>`;
+}
+function searchView(scope){
+ return `<span data-search-view="${scope}" role="status">${searchMarkup(scope)}</span>`;
+}
+function paintSearch(){
+ document.querySelectorAll('[data-search-view]').forEach(el=>{
+  el.innerHTML=searchMarkup(el.dataset.searchView);
+ });
+}
+async function refreshSearch(){
+ const {search}=await api('pulse');
+ if(search){S.search=search;paintSearch();}
+}
 function webFields(){
  return `<div class="web-fields"><div class="web-input">${icon('search',16)}<input id="web-query" value="${esc(query)}" maxlength="250" placeholder="웹에 보낼 검색어 · 비우면 로컬 자료만 사용" aria-label="외부 검색어"></div>
  <select id="web-provider" aria-label="검색 서비스">${providerOptions(chosenProvider())}</select>
- <small>입력한 검색어만 확인 후 외부로 보냅니다.</small></div>`;
+ ${searchView('chat')}<small>확인한 검색어만 외부로 보냅니다.</small></div>`;
 }
 function quickControls(){
  const n=(S.memories||[]).length;
@@ -396,12 +432,18 @@ function memoryDialog(){
  btn('close','닫기','primary'),true);
 }
 function preferenceCards(){
- const prefs=S.prefs||{};
+ const prefs=S.prefs||{},managed=prefs.managed_search!==false;
  return `<div class="box form">${titleRow('공통 기억',btn('memories','기억 관리 '+icon('chevron-right',16),'link'))}
  <p class="helper">저장된 기억 ${S.memories?.length||0}개 · ${prefs.memory===false?'사용 안 함':prefs.mem0?'Mem0 사용':'사용 중'}</p></div>
- <div class="box form" id="integrations"><h2>검색과 음성 도구</h2>
- ${field('기본 검색 서비스',`<select id="default-provider">${providerOptions(prefs.provider||'auto')}</select>`,'자동은 DuckDuckGo, Bing, Wikipedia 순으로 검색합니다. 검색어를 비우면 웹에 연결하지 않습니다.')}
- ${field('SearXNG 서버',`<input type="url" id="searxng" value="${esc(prefs.searxng||'http://127.0.0.1:8888')}">`,'JSON 응답을 허용한 로컬 SearXNG 서버를 먼저 실행하세요.')}
+ <div class="box form" id="integrations"><h2>웹 검색</h2>
+ <p class="helper">대화에서 웹 검색을 켜고 검색어를 입력하면 확인 후 검색합니다. 질문 본문과 첨부 자료는 검색 엔진에 보내지 않습니다.</p>
+ ${searchView('panel')}
+ ${toggle('managed-search','내장 SearXNG 사용 · Model Desk와 함께 시작',managed)}
+ <div id="external-search" ${managed?'hidden':''}>
+ ${field('기존 SearXNG 주소',`<input type="url" id="searxng" autocomplete="off" value="${esc(prefs.searxng||'http://127.0.0.1:8888')}" ${managed?'disabled':''}>`,'이 PC에서 실행 중인 서버의 주소와 포트를 입력하세요. JSON 형식의 검색 응답을 지원해야 합니다.')}
+ </div>
+ ${field('기본 검색 서비스',`<select id="default-provider">${providerOptions(prefs.provider||'auto')}</select>`,providerHint(prefs.provider||'auto'))}
+ <h2 class="voice-title">음성 도구</h2>
  ${field('Whisper 음성 인식 모델',pathInput('whisper',prefs.whisper,'자동 · 다국어 기본 모델',true),'선택 사항 · 로컬 ggml 모델(.bin)')}
  ${field('Piper 음성 합성 모델',pathInput('piper',prefs.piper,'자동 · 한국어 KSS',true),'선택 사항 · 음성 모델(.onnx)과 설정(.onnx.json)을 같은 폴더에 두세요.')}
  <div class="foot-row">${btn('save-prefs','연동 설정 저장','primary')}</div></div>`;
@@ -454,9 +496,18 @@ async function workspaceAction(a,k){
   await api(a==='save-memory'?'memory_save':'memory_delete',data);await sync();draw();memoryDialog();break;
  }
  case 'integrations':go('settings');$('#integrations').scrollIntoView({block:'center'});break;
- case 'save-prefs':
-  S.prefs=await api('prefs',{provider:$('#default-provider').value,searxng:$('#searxng').value.trim(),whisper:$('#whisper').value.trim(),piper:$('#piper').value.trim()});
-  provider='';toast('검색과 음성 도구 설정을 저장했습니다.');break;
+ case 'refresh-search':await refreshSearch();break;
+ case 'save-prefs':{
+  const managed=$('#managed-search').checked;
+  const updates={provider:$('#default-provider').value,managed_search:managed,
+   whisper:$('#whisper').value.trim(),piper:$('#piper').value.trim()};
+  if(!managed)updates.searxng=$('#searxng').value.trim();
+  S.prefs=await api('prefs',updates);
+  provider='';
+  if($('#searxng'))$('#searxng').value=S.prefs.searxng;
+  toast('검색과 음성 도구 설정을 저장했습니다.');
+  await refreshSearch();break;
+ }
  default:return false;
  }
  return true;

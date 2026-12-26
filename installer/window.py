@@ -9,6 +9,8 @@ import tkinter as tk
 from collections import deque
 from tkinter import messagebox, ttk
 
+from installer.system_info import DESK_SERIES
+
 INK, MUTED, BORDER = "#1a2132", "#606b81", "#e0e5ef"
 ACCENT, PAGE, WHITE = "#465dee", "#f5f7fc", "#ffffff"
 WARN, ERROR, GREEN = "#96500e", "#b42336", "#087c68"
@@ -55,7 +57,7 @@ class _Window:
         self.scale = max(1, root.winfo_fpixels("1i") / 96) if sys.platform == "win32" else 1
         self.face = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
         px = self.px
-        root.title("Model Desk 설치")
+        root.title(f"Model Desk {DESK_SERIES} 설치")
         if sys.platform == "win32" and getattr(sys, "frozen", False):
             try:
                 root.iconbitmap(sys.executable)
@@ -76,7 +78,7 @@ class _Window:
 
         top = self.bar("top")
         self.brand(top)
-        self.label(top, "Model Desk", 19, bold=True).pack(side="left", padx=(px(10), px(12)))
+        self.label(top, f"Model Desk {DESK_SERIES}", 19, bold=True).pack(side="left", padx=(px(10), px(12)))
         self.label(top, "설치 도우미", 13, MUTED).pack(side="left")
         self.steps = []
         for title in ("3  완료", "2  설치", "1  구성"):
@@ -291,6 +293,8 @@ class _Window:
             name = tk.Frame(items, bg=WHITE)
             name.grid(row=row, column=2, sticky="ew", pady=px(10))
             self.line(name, model["title"], 15, INK, True)
+            if key == "desk":
+                self.line(name, "SearXNG 검색 포함 · 앱과 함께 자동 실행", 13, ACCENT)
             self.line(name, model["path"], 12, MUTED)
             size = self.label(items, "최대 " + _size(model["size"]), 13, MUTED)
             size.grid(row=row, column=3, padx=(px(8), 0))
@@ -449,7 +453,7 @@ class _Window:
             return
         self.state = "done"
         self.page(2, "설치를 완료했습니다")
-        self.line(self.body, "Model Desk를 열어 시작하세요.", 14, MUTED, gap=6)
+        self.line(self.body, "SearXNG 검색은 별도 설치 없이 Model Desk와 함께 시작됩니다.", 14, MUTED, gap=6)
         box = self.card()
         for model in self.info["models"]:
             if model["id"] in self.selected:

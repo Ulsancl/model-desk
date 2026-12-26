@@ -18,6 +18,23 @@ from test_vision import png, JPEG
 
 
 def check(page, case, port):
+    # Emulate the packaged app without starting a search engine or contacting a website.
+    case.desk.prefs["provider"] = "searxng"
+    service = dict(status="ready", detail="내장 서버 준비 완료", managed=True,
+                   endpoint="http://127.0.0.1:18019")
+
+    def view():
+        if case.desk.prefs["managed_search"]:
+            return service.copy()
+        return dict(status="external", detail="기존 서버", managed=False,
+                    endpoint=case.desk.prefs["searxng"])
+
+    with patch.object(case.desk.search, "view", side_effect=view), \
+         patch.object(case.desk.search, "endpoint", side_effect=lambda cancel=None: view()["endpoint"]):
+        check_session(page, case, port, service)
+
+
+def check_session(page, case, port, service):
     errors, dialogs = [], []
     page.set_default_timeout(9000)
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -112,17 +129,23 @@ def check(page, case, port):
     assert case.desk.db.history(2)[-1]["question"] == "질문 수정본"
     click("context-info")
     click("compact")
-    send("이어서 요약", 3)
+    click("web")
+    assert page.input_value("#web-provider") == "searxng"
+    page.wait_for_selector("[data-search-view=chat] .ready")
+    with patch("web_tools.search") as lookup:
+        send("이어서 요약", 3)
+        lookup.assert_not_called()
     assert case.desk.db.history(2)[-1]["details"]["compacted"]
 
-    click("web")
     page.fill("#web-query", "외부 공개 검색어")
+    page.select_option("#web-provider", "wiki")
+    assert not page.locator("[data-search-view=chat] .ready").count()
     page.select_option("#web-provider", "searxng")
     with patch("web_tools.search", return_value=[dict(
             title="<태그>", text="검증 문장", url="https://example.org/source")]) as search:
         send("질문 본문은 로컬에 유지", 4)
         search.assert_called_once()
-        assert search.call_args.args[:2] == ("외부 공개 검색어", "searxng")
+        assert search.call_args.args[:3] == ("외부 공개 검색어", "searxng", service["endpoint"])
     page.locator(".evidence summary").last.click()
     assert page.locator(".evidence a").last.get_attribute("href") == "https://example.org/source"
     assert "외부 공개 검색어" in dialogs[-1] and "질문 본문" not in dialogs[-1]
@@ -146,13 +169,46 @@ def check(page, case, port):
         assert download.value.path().read_bytes() == buf.getvalue()
         click("close")
     click("nav", "settings")
+    assert page.is_checked("#managed-search")
+    assert not page.is_visible("#searxng")
+    assert service["endpoint"] in page.inner_text(".search-panel")
+    for status in ("starting", "error", "missing", "ready"):
+        service["status"] = status
+        service["detail"] = "서버 <상태> " + status
+        click("refresh-search")
+        page.wait_for_selector(".search-panel ." + status)
+        assert service["detail"] in page.inner_text(".search-panel")
+    page.uncheck("#managed-search")
     page.select_option("#default-provider", "duckduckgo")
     page.fill("#searxng", "http://127.0.0.1:8889")
     click("save-prefs")
     page.wait_for_function("()=>S.prefs.provider==='duckduckgo'")
     assert case.desk.prefs["searxng"] == "http://127.0.0.1:8889"
+    assert not case.desk.prefs["managed_search"]
+    page.wait_for_selector(".search-panel .external")
+    assert case.desk.prefs["searxng"] in page.inner_text(".search-panel")
+    page.check("#managed-search")
+    page.select_option("#default-provider", "searxng")
+    click("save-prefs")
+    page.wait_for_selector(".search-panel .ready")
+    assert case.desk.prefs["managed_search"]
+    assert not page.is_visible("#searxng")
     click("nav", "tools")
-    for tool in ("whisper", "docling", "playwright", "crawl4ai", "mem0", "searxng"):
+    page.wait_for_selector("[data-search-view=tile] .ready")
+    click("tool", "searxng")
+    with patch("web_tools.search", return_value=[dict(
+            title="자료", text="검색한 내용", url="https://example.org/search")]) as lookup:
+        page.wait_for_selector("dialog .search-panel .ready")
+        click("run-tool", "searxng")
+        page.wait_for_selector("dialog .warning")
+        lookup.assert_not_called()
+        page.fill("#query", "  도구 전용 문구  ")
+        click("run-tool", "searxng")
+        page.wait_for_selector("dialog .read")
+        lookup.assert_called_once()
+        assert lookup.call_args.args[:3] == ("도구 전용 문구", "searxng", service["endpoint"])
+    click("close")
+    for tool in ("whisper", "docling", "playwright", "crawl4ai", "mem0"):
         click("tool", tool)
         page.wait_for_selector(".dialog-body input")
         click("close")
@@ -166,7 +222,7 @@ def check(page, case, port):
         assert page.evaluate("document.querySelector('#suggestions').getBoundingClientRect().right<=innerWidth")
         page.press("#question", "Escape")
     assert not errors, errors
-    print("Shared memory, slash commands, project mentions, images, fork, compact, search, audio and layout passed.")
+    print("Shared memory, slash commands, project mentions, images, fork, compact, managed and external search, audio and layout passed.")
 
 
 if __name__ == "__main__":

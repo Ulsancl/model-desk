@@ -1,0 +1,32 @@
+# JSON-only SearXNG service for this instance of Model Desk.
+use_default_settings:
+  engines:
+    keep_only:
+      - duckduckgo
+      - bing
+      - brave
+      - naver
+      - wikipedia
+general:
+  contact_url: https://github.com/Ulsancl/model-desk
+  enable_metrics: false
+server:
+  bind_address: 127.0.0.1
+  public_instance: false
+  limiter: false
+  image_proxy: false
+search:
+  formats: [json]
+  default_lang: ko
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 5.0
+engines:
+  - name: bing
+    disabled: false
+  - name: naver
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: wikipedia
+    display_type: [list]

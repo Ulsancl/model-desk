@@ -21,10 +21,11 @@ from urllib.error import HTTPError
 from xml.etree import ElementTree
 
 import shared_tools as tools
+from search_service import LocalEndpoint
 
 _DEFAULT = "http://127.0.0.1:8888"
 _LIMIT = 2 * 1024 * 1024
-_UA = "ModelDesk/2.1 (https://github.com/Ulsancl/model-desk)"
+_UA = "ModelDesk/2.2 (https://github.com/Ulsancl/model-desk)"
 _BAD = re.compile(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 
 
@@ -89,7 +90,7 @@ class _Pinned(HTTPSHandler):
         return self.do_open(connect, req, context=self._context)
 
 
-def _get(url, cancel, *, local=False, page=False):
+def _get(url, cancel, *, local=False, page=False, token=None):
     """Restrict search requests to a fixed target. Validate each page redirect anew."""
     deadline = time.monotonic() + 15
     for _ in range(4):
@@ -102,6 +103,8 @@ def _get(url, cancel, *, local=False, page=False):
             handlers.append(_Pinned(_address(urlsplit(url).hostname)))
         _check(cancel)
         req = Request(url, headers={"User-Agent": _UA, "Accept-Encoding": "identity"})
+        if local and token:
+            req.add_unredirected_header('X-Desk-Search',token)
         try:
             response = build_opener(*handlers).open(req, timeout=7)
         except HTTPError as exc:
@@ -207,8 +210,11 @@ _local_base = endpoint
 
 def _results(q, provider, base, cancel):
     if provider == "searxng":
+        token = None
+        if isinstance(base, LocalEndpoint):
+            token, base = base.token, base.url
         url = base + "/search?" + urlencode({"q": q, "format": "json"})
-        obj = json.loads(_fetch(url, cancel, local=True)[1])
+        obj = json.loads(_fetch(url, cancel, local=True, token=token)[1])
         return [dict(title=r.get("title"), url=r.get("url"), text=r.get("content") or r.get("title"))
                 for r in obj["results"][:20] if isinstance(r, dict)]
     if provider == "wiki":
@@ -241,7 +247,10 @@ def search(query: str, provider: str = "auto", endpoint: str = _DEFAULT,
     if provider not in ("auto", "searxng", "wiki", "duckduckgo"):
         raise ValueError("지원하지 않는 검색 서비스입니다.")
     if provider == "searxng":
-        endpoint = _local_base(endpoint)
+        if isinstance(endpoint,LocalEndpoint):
+            _local_base(endpoint.url)
+        else:
+            endpoint = _local_base(endpoint)
     services = ("duckduckgo", "bing", "wiki") if provider == "auto" else (provider,)
     for service in services:
         _check(cancel)
@@ -253,6 +262,8 @@ def search(query: str, provider: str = "auto", endpoint: str = _DEFAULT,
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
                 http.client.HTTPException, ElementTree.ParseError) as exc:
             if service == "searxng":
+                if isinstance(endpoint,LocalEndpoint):
+                    raise RuntimeError("내장 SearXNG 검색에 실패했습니다. 연결 상태를 확인하고 다시 시도하세요.") from exc
                 raise RuntimeError("로컬 SearXNG 주소와 settings.yml의 search.formats JSON 허용을 확인하세요.") from exc
             if provider != "auto":
                 raise RuntimeError("검색 서비스에 연결할 수 없습니다. 잠시 후 다시 시도하세요.") from exc
@@ -364,7 +375,7 @@ def _snapshot(url, folder, cancel):
         "--timeout-navigation", "15000", "--init-page", "init.ts"]
     with _worker(cmd, folder, cancel) as proc:
         tools._rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                          "clientInfo": {"name": "ModelDesk", "version": "2.1.0"}})
+                                          "clientInfo": {"name": "ModelDesk", "version": "2.2.0"}})
         tools._rpc(proc, None, "notifications/initialized", {})
         for seq, name, args in [(2, "browser_navigate", {"url": url}), (3, "browser_snapshot", {"filename": "snapshot.yml"})]:
             _check(cancel)
