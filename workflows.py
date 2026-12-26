@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
+from projects import _relative
 import source_context
 
 EFFORTS = {'qwen': ['off','low','high','xhigh'], 'mistral': ['low','high','max'],
@@ -33,14 +33,31 @@ CODE = ('설명이나 검토만 원하면 변경하지 마세요. 최신 요청�
         '프로젝트 지침과 인접한 구현, 기존 테스트에서 근거를 찾고 실제로 사용되는 원본을 수정하세요. '
         '기존 사용자 변경을 보존하고 관련 없는 파일은 건드리지 마세요. 실패한 테스트를 약화하지 마세요. '
         '정적 검사만으로 실행 성공을 주장하지 마세요.')
-PATCH = '''파일을 고쳐야 할 때만 설명 뒤에 아래 형식의 desk-edit 블록 하나를 붙이세요.
+_CONTEXT_FILE_LIMIT = 8  # 직접 지정, 계획, 의존성, 검색 후보의 읽기 시도를 모두 합산한다.
+_PLAN_LIMITS = {'plan': (4, 200), 'files': (6, 400), 'search': (2, 80)}
+PLAN_SCHEMA = {
+    'type': 'object', 'additionalProperties': False, 'required': list(_PLAN_LIMITS),
+    'properties': {key: {'type': 'array', 'maxItems': count, 'uniqueItems': True,
+                         'items': {'type': 'string', 'minLength': 1, 'maxLength': size}}
+                   for key, (count, size) in _PLAN_LIMITS.items()},
+}
+EDIT_SCHEMA = {
+    'type': 'object', 'additionalProperties': False, 'required': ['changes'],
+    'properties': {'changes': {'type': 'array', 'maxItems': 32, 'uniqueItems': True,
+                               'items': {'type': 'object', 'additionalProperties': False,
+                                         'required': ['path', 'before', 'after'],
+                                         'properties': {'path': {'type': 'string', 'minLength': 1, 'maxLength': 512},
+                                                        'before': {'type': 'string'}, 'after': {'type': 'string'}}}}},
+}
+PATCH = '''수정 요청에는 설명 뒤에 아래 형식의 desk-edit 블록 하나를 붙이세요. 변경이 없으면 {"changes":[]}를 사용하세요.
 ```desk-edit
 {"changes":[{"path":"src/main.py","before":"기존의 정확한 원문","after":"교체할 원문"}]}
 ```
 기존 파일은 실제 읽은 원문에서 유일한 연속 부분을 공백과 줄바꿈까지 정확하게 적으세요. 새 파일은 before를 빈 문자열로 두세요.
 경로는 프로젝트 상대 경로입니다. JSON 규칙에 맞게 줄바꿈을 이스케이프하세요. 파일 변경과 테스트는 사용자가 별도로 승인해야 합니다.
-변경이 적용되었거나 테스트를 실행했다고 주장하지 마세요.'''
-BLOCK = re.compile(r'^```desk-edit[ \t]*\r?\n(.+?)\r?\n```[ \t]*$', re.MULTILINE | re.DOTALL)
+변경이 적용되었거나 테스트를 실행했다고 주장하지 마세요.
+블록 내부의 JSON 스키마 ''' + json.dumps(EDIT_SCHEMA, separators=(',', ':'))
+BLOCK = re.compile(r'^```desk-edit[ \t]*\r?\n(.+?)\r?\n```[ \t]*\r?$', re.MULTILINE | re.DOTALL)
 
 
 def profiles(native):
@@ -136,108 +153,166 @@ def check_cancel(cancel):
         raise InterruptedError('생성을 중지했습니다.')
 
 
-def read_plan(text):
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('JSON에 중복 키가 있습니다.')
+        result[key] = value
+    return result
+
+
+def read_plan(text, paths=None):
+    """형식 오류를 일부만 반영하지 않고 전체 계획을 버린 뒤 기본 탐색을 사용한다."""
+    if not isinstance(text, str) or len(text) > 32768:
+        return {}
     try:
-        raw = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text.strip(), re.DOTALL)
-        plan = json.loads(raw.group(1) if raw else text)
-        if isinstance(plan,dict):
-            return {key: [s.strip()[:size] for s in plan[key][:limit] if isinstance(s,str) and s.strip()]
-                    for key,limit,size in [('plan',4,200),('files',6,400),('search',2,80)]
-                    if isinstance(plan.get(key),list)}
-    except (ValueError, TypeError):
-        pass
-    return {}
+        raw = re.fullmatch(r'```(?:json)?(.*)```', text.strip(), re.DOTALL)
+        plan = json.loads(raw.group(1) if raw else text, object_pairs_hook=_unique_object)
+        if not isinstance(plan, dict) or plan.keys() != _PLAN_LIMITS.keys():
+            return {}
+        for key, (count, size) in _PLAN_LIMITS.items():
+            items = plan[key]
+            if not isinstance(items, list) or len(items) > count:
+                return {}
+            if any(not isinstance(s, str) or not s.strip() or len(s) > size or
+                   re.search(r'[\x00-\x1f\x7f\ud800-\udfff\u2028-\u202e\u2066-\u2069]', s) for s in items):
+                return {}
+            plan[key] = [s.strip() for s in items]
+            if len(set(plan[key])) != len(items):
+                return {}
+        if any(_relative(p) != p or (paths is not None and p not in paths) for p in plan['files']):
+            return {}
+        return plan
+    except (ValueError, RecursionError):
+        return {}
 
 
 def project_context(projects, project, question, mode, messages, generate_plan, emit, cancel, selected=()):
     """Allow a planning pass to select bounded reads. No arbitrary model tool calls."""
+    check_cancel(cancel)
     tree = projects.tree(project)
     files = tree.splitlines()
     paths = set(files)
+    if len(selected) > _CONTEXT_FILE_LIMIT or any(not isinstance(p, str) or p not in paths for p in selected):
+        raise ValueError(f'프로젝트 목록의 파일을 {_CONTEXT_FILE_LIMIT}개까지 지정하세요.')
     emit({'step': f'프로젝트 파일 목록 확인 · {len(files)}개'})
     plan = {}
     if mode == 'agent':
         emit({'step':'계획 작성 · 읽을 파일 선택'})
         guide = ('다음 작업의 간단한 실행 계획, 읽을 파일, 필요한 경우 검색어를 JSON 한 개로만 반환하세요. '
                  '파일 목록에서 상대 경로를 고르세요. 사용자에게 보여 줄 작업 제목만 쓰세요. '
-                 '예시 {"plan":["호출부 확인","경계값 검사"],"files":["app.py"],"search":["main"]}')
+                 '예시 {"plan":["호출부 확인","경계값 검사"],"files":["app.py"],"search":["main"]}\n'
+                 'JSON 스키마 ' + json.dumps(PLAN_SCHEMA, separators=(',', ':')))
         planner = dict(messages[0], content=messages[0]['content']+'\n'+guide)
         prompt = [planner, *messages[1:], dict(role='user', content=user_text(question, [], '[파일 목록]\n'+tree))]
-        plan = read_plan(generate_plan(budget(prompt)))
+        plan = read_plan(generate_plan(budget(prompt)), paths)
         if not plan:
             emit({'step':'계획을 읽을 수 없어 파일명과 코드 검색으로 진행합니다.'})
         for task in plan.get('plan', []):
             emit({'step':'계획 · '+task})
     check_cancel(cancel)
-    folded = question.casefold()
-    explicit = [p for p in files if p.casefold() in folded or Path(p).name.casefold() in folded]
-    candidates = [*selected, *explicit, *plan.get('files', []), 'AGENTS.md']
-    terms = re.findall(r'(?<![\w.])[a-zA-Z_][a-zA-Z_0-9]{3,}', question)
+    ranking = source_context.FileRanking(files, question, plan)
     evidence = ['[프로젝트 파일 목록]\n'+tree]
     if plan.get('plan'):
         evidence.append('[작업 계획]\n'+'\n'.join(plan['plan']))
-    for term in (plan.get('search') or terms)[:2]:
+    used, attempted = {}, set()
+
+    def read(path):
         check_cancel(cancel)
-        matches = projects.search(project, term)[:8000]
-        evidence.append(f'[프로젝트 검색 · {term}]\n{matches}')
-        emit({'step':'코드 검색 · '+term})
-        candidates.extend(line.split(':',1)[0] for line in matches.splitlines()[:5])
-    candidates.extend(source_context.related_tests(paths, candidates))
-    candidates.extend(['README.md','pyproject.toml','package.json'])
-    candidates.extend(p for p in files if Path(p).suffix in ('.py','.ts','.js','.rs','.go','.cpp','.java'))
-    used, remaining = {}, 100000
-    for path in dict.fromkeys(candidates):
-        if len(used) >= 8 or remaining <= 0:
-            break
-        if path not in paths:
-            continue
-        check_cancel(cancel)
+        attempted.add(path)
         try:
             body = projects.read(project, path)
         except (OSError, ValueError, RuntimeError):
             if path in selected:
                 raise ValueError('지정한 파일을 읽지 못했습니다. '+path)
             emit({'step': '읽기 생략 · '+path})
-            continue
-        # Reserve space for every explicitly attached file.
-        take = min(remaining, 32000, max(1, remaining//max(1,len(selected)-len(used))))
+            return
         used[path] = body
-        excerpt = source_context.excerpt(body, question, take, plan.get('search') or terms)
-        if mode == 'agent' and (symbols := source_context.symbols(path, body)):
+        ranking.observe(path, body)
+
+    # 사용자가 지정한 순서를 지키고 오류 위치의 실제 호출을 검색어에 반영한다.
+    for path in dict.fromkeys(selected):
+        read(path)
+    while len(attempted) < _CONTEXT_FILE_LIMIT and (path := ranking.next_file(attempted, explicit=True)):
+        read(path)
+    terms = ranking.search_terms()
+    for term in terms:
+        check_cancel(cancel)
+        matches = ranking.search_hits(term, projects.search(project, term))
+        evidence.append(f'[프로젝트 검색 · {term}]\n{matches}')
+        emit({'step':'코드 검색 · '+term})
+    while len(attempted) < _CONTEXT_FILE_LIMIT and (path := ranking.next_file(attempted)):
+        read(path)
+    if links := ranking.describe(used):
+        evidence.append('[파일 의존성 후보]\n'+links)
+    # 작은 파일의 여유분을 먼저 배정해 앞쪽 대형 파일의 발췌 손실을 줄인다.
+    remaining, allowances = 100000, {}
+    for index, path in enumerate(sorted(used, key=lambda p: len(used[p]))):
+        allowances[path] = min(len(used[path]), 32000, remaining // (len(used)-index))
+        remaining -= allowances[path]
+    for path, body in used.items():
+        check_cancel(cancel)
+        take = allowances[path]
+        excerpt = source_context.excerpt(body, question, take, terms)
+        if mode == 'agent' and (symbols := ranking.symbols.get(path)):
             evidence.append('[정의와 호출 · '+path+']\n'+'\n'.join(symbols)[:1500])
-        remaining -= len(excerpt)
         note = ' · 일부' if len(body) > take else ''
         evidence.append(f'[프로젝트 원문 · {path}{note}]\n{excerpt}')
         emit({'step':'파일 확인 · '+path+note})
     return '\n\n'.join(evidence), used
 
 
+def _read_changes(text, read_files):
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_object)
+    except (json.JSONDecodeError, RecursionError) as e:
+        raise ValueError('수정 JSON이 불완전하거나 중첩이 너무 깊습니다.') from e
+    if not isinstance(data, dict) or data.keys() != {'changes'}:
+        raise ValueError('수정 블록에는 changes 목록만 허용됩니다.')
+    changes = data['changes']
+    if not isinstance(changes, list) or len(changes) > 32:
+        raise ValueError('수정 목록에 변경을 32개까지 입력하세요.')
+    seen = set()
+    for item in changes:
+        if (not isinstance(item, dict) or item.keys() != {'path', 'before', 'after'}
+                or not all(isinstance(v, str) for v in item.values())):
+            raise ValueError('각 변경에 path, before, after 문자열만 필요합니다.')
+        path, before, after = item['path'], item['before'], item['after']
+        if _relative(path) != path or any(re.search(r'[\ud800-\udfff]', v) for v in item.values()):
+            raise ValueError('경로와 원문의 문자 형식을 확인하세요.')
+        if (path, before) in seen or before == after:
+            raise ValueError('중복 변경이 있거나 변경 전후가 같습니다.')
+        seen.add((path, before))
+        if before and path not in read_files:
+            raise ValueError('원문을 읽지 않은 파일입니다. 경로를 지정해 다시 요청하세요.')
+        if not before and path in read_files:
+            raise ValueError('기존 파일은 교체할 원문이 필요합니다.')
+    return changes
+
+
 def preview_reply(projects, project, reply, read_files, steps):
     """Parse only an explicit proposal. A separate user action is required for all writes."""
-    answer = reply['text']
+    answer = reply.get('text')
+    if not isinstance(answer, str) or reply.get('finish'):
+        steps.append('수정안 검증 실패 · 응답이 완전하지 않습니다.')
+        return None
     if '```desk-edit' not in answer:
         return None
-    blocks = list(BLOCK.finditer(answer))
     try:
-        if len(blocks) != 1 or answer.count('```desk-edit') != 1:
-            raise ValueError('수정 블록 하나가 필요합니다.')
-        data = json.loads(blocks[0].group(1))
-        changes = data.get('changes') if isinstance(data,dict) else None
-        if not isinstance(changes,list) or any(not isinstance(c,dict) or not isinstance(c.get('path'),str)
-                                                for c in changes):
-            raise ValueError('수정 목록을 확인하세요.')
+        block = BLOCK.search(answer) if answer.count('```desk-edit') == 1 else None
+        if not block or answer[block.end():].strip():
+            raise ValueError('설명 뒤에 완전한 수정 블록 하나가 필요합니다.')
+        changes = _read_changes(block.group(1), read_files)
         if not changes:
-            reply['text'] = BLOCK.sub('', answer).strip() or '변경할 파일이 없습니다.'
+            reply['text'] = answer[:block.start()].strip() or '변경할 파일이 없습니다.'
             steps.append('수정안 검증 완료 · 변경 없음')
             return None
-        for change in changes:
-            if change.get('before') and change['path'] not in read_files:
-                raise ValueError('원문을 읽지 않은 파일입니다. 경로를 지정해 다시 요청하세요.')
         record = projects.preview(project, changes, expected=read_files)
     except (ValueError, RuntimeError, OSError) as e:
         steps.append('수정안 검증 실패 · '+str(e)[:200])
         reply['text'] = answer+'\n\n수정안을 만들 수 없습니다. '+str(e)[:200]
         return None
-    reply['text'] = BLOCK.sub('', answer).strip() or '변경 전후를 확인하고 적용할 수 있습니다.'
+    reply['text'] = answer[:block.start()].strip() or '변경 전후를 확인하고 적용할 수 있습니다.'
     steps.append(f"수정안 준비 · {len(record['files'])}개 파일")
     return record['id']

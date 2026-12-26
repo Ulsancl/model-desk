@@ -327,7 +327,7 @@ class Hosts:
         return qwen_profiles.registry(_request("qwen", "/lora-adapters", cancel=cancel))
 
     def chat(self, model: str, messages: list[dict], effort: str, max_tokens: int,
-             native: bool = True, *, on_event=None, cancel=None, qwen_profile=None) -> dict:
+             native: bool = True, *, on_event=None, cancel=None, qwen_profile=None, response_schema=None) -> dict:
         if model not in _PORT:
             raise ValueError("지원하지 않는 모델입니다.")
         levels = {"qwen": ("off", "low", "high", "xhigh"), "mistral": ("low", "high", "max")}
@@ -337,6 +337,9 @@ class Hosts:
                        reasoning_effort=effort, **_SAMPLING[model])
         if qwen_profile is not None and model != "qwen":
             raise ValueError("Qwen4 프로필은 Qwen4에만 사용할 수 있습니다.")
+        if response_schema is not None:
+            payload['response_format'] = {'type':'json_schema','json_schema':{
+                'name':'desk_result','strict':True,'schema':response_schema}}
         adapter = None
         visual = vision.has_image(model, messages)
         if max_tokens:
@@ -384,6 +387,7 @@ class Hosts:
                                      headers=headers)
                 if adapter is not None:
                     answer["qwen_adapter"] = qwen_profiles.confirm_selection(adapter, answer)
+                answer.pop('lora',None)
                 return answer
             if visual:
                 try:

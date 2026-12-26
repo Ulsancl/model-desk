@@ -93,6 +93,7 @@ function cards(){
  return `<article class="model ${k}"><img class="art" src="/${k}.svg" draggable="false" alt="">
  <span class="status ${live?'on':start?'starting':''}" title="${esc(s.detail)}"><i></i>${label}</span>
  <h3>${x.title}</h3><p>${x.spec} · ${x.engine}</p>
+ ${live?'<small class="feature-line">'+[s.vision===true?'이미지 표시':s.vision===false||k==='glimmer'?'텍스트 전용':'이미지 미확인',s.verified?.count_matches===true?'계수 일치':s.verified?.count_matches===false?'계수 차이':'계수 미확인',s.verified?.schema===true?'스키마 확인':''].filter(Boolean).join(' · ')+'</small>':''}
  <div class="model-bottom">${control}${s.owned?ib('stop','square','모델 종료',k,'stop'):ib('detail','more-horizontal','모델 정보 및 설정',k)}</div>
  ${deskPerformance.preview(S.logs,k)}</article>`;
  }).join('');
@@ -137,6 +138,7 @@ function conversations(){
  return `<div class="chat-main"><div class="chat-top">
  ${btn('threads',icon('history',17)+'대화 목록','link')}
  <strong>${esc(S.threads.find(t=>t.id===thread)?.title||'새 대화')}</strong>
+ ${thread?btn('handoff','인계 기록','link handoff'):''}
  ${thread?ib('delete-thread','trash-2','대화 삭제',thread):''}</div>
  <div class="messages">${visibleTurns().map((t,i)=>`<div class="ask" data-turn="${esc(t.id)}" tabindex="-1">${ib('branch','pen-line','질문을 수정해 새 대화로 이어가기',i)}<div>${pastSources(t)}<div class="bubble">${esc(t.question)}</div></div></div>
  <div class="answer"><div class="line-head ${t.model}"><i></i><b>${models[t.model].title}</b>${ib('copy-answer','copy','답변 복사',i)}${ib('save-answer','file-plus-2','자료함에 저장',i)}${ib('listen','speaker','Piper로 읽기',i)}</div><div class="text">${answerText(t.answer)}</div>
@@ -195,7 +197,7 @@ function paintJob(){
   $('#job .job').childNodes[1].nodeValue=' 응답 생성 진행 중 · '+Math.max(0,Math.round((Date.now()-busy.started)/1000))+'초';
   return;
  }
- const name=busy?.op==='tool'?tools[busy.action][0]:({start:'모델 시작',stop:'모델 종료',chat:'응답 생성',test:'프로젝트 검사',evaluate:'질문 세트 평가',compare:'모델 비교',temporary:'임시 질문'})[busy?.op];
+ const name=busy?.op==='tool'?tools[busy.action][0]:({start:'모델 시작',stop:'모델 종료',chat:'응답 생성',test:'프로젝트 검사',evaluate:'질문 세트 평가',compare:'모델 비교',temporary:'임시 질문',verify_reference:'원문 대조',probe:'모델 기능 검사'})[busy?.op];
  $('#job').innerHTML=busy?`<div class="job">${icon('loader-circle')} ${name} 진행 중 · ${Math.max(0,Math.round((Date.now()-busy.started)/1000))}초${stoppable(busy)?btn('cancel',icon('square',13)+(busy.cancelling?'중지 중':'생성 중지'),'cancel'):''}</div>`:
  (result?`<div class="job">${icon('check')} ${esc(result.title)} 완료 ${btn('result','결과 보기','link')}${ib('discard','x','닫기')}</div>`:'');
  document.querySelectorAll('[data-action=send],[data-action=start],[data-action=stop]').forEach(b=>b.disabled=!!busy);
@@ -226,7 +228,10 @@ function toolDialog(k,prefill=''){
   form+=field(k==='kordoc'?'문서 파일':k==='qmd_index'?'Markdown 폴더':'프로젝트 폴더',pathInput('tool-path',['repomix','serena'].includes(k)?project:'','로컬 절대 경로',k==='kordoc'));
  }
  if(k==='kordoc')form+='<label class="check"><input id="ocr" type="checkbox">스캔 문서 OCR 강제 적용</label>';
- if(k==='qmd_search')form+=btn('tool',icon('folder-plus',16)+'폴더 색인 만들기 / 갱신','secondary','qmd_index')+(S.index?'<p class="helper">현재 색인 · '+esc(S.index)+'</p>':'');
+ if(k==='qmd_search'||k==='qmd_index'){
+  form+='<p class="helper" id="index-scope">검색 범위 · '+esc(project||'공통')+'</p>';
+  if(k==='qmd_search')form+=btn('tool',icon('folder-plus',16)+'폴더 색인 만들기 / 갱신','secondary','qmd_index');
+ }
  if(k==='bge')form+=field('검색 범위',`<div class="bge-list">${S.materials.map(m=>`<label class="check"><input type="checkbox" value="${m.id}" class="matcheck" ${ids.includes(m.id)?'checked':''}>${esc(m.title)}</label>`).join('')||'공유 자료함에 먼저 자료를 추가하세요.'}</div>`,'최대 20개. 긴 자료는 일부 구간을 추려서 검색합니다.');
  if(['qmd_search','serena','bge','searxng','mem0'].includes(k))form+=field(k==='serena'?'심볼 이름':'검색어','<input id="query" maxlength="500" placeholder="'+(k==='serena'?'OrderService':'계약 기간 연장 조건')+'">');
  if(['bench','evaluate'].includes(k)){
@@ -242,6 +247,16 @@ function toolDialog(k,prefill=''){
  if(k==='evaluate')form+=field('대기열 우선순위 · 높을수록 먼저 실행','<input id="eval-priority" type="number" min="0" max="9" value="5">','대기열에 추가하면 문항별 결과가 이 PC에 저장됩니다. 목록은 앱을 종료하면 비워집니다.');
  const queue=k==='evaluate'?btn('queue-list','대기열 보기','link')+btn('queue-add','대기열에 추가','secondary',k):'';
  modal(title,form,queue+foot(k==='searxng'?'검색':'실행','run-tool',k));
+ if(k==='qmd_search'||k==='qmd_index'){
+  const info=$('#index-scope'), folder=k==='qmd_index'?$('#tool-path'):null;
+  info.dataset.project=project;
+  api('qmd_status',{project}).then(data=>{
+   if(!info.isConnected||info.dataset.project!==project)return;
+   info.textContent+=data.stale?' · 재색인 필요 · '+data.reason:(data.folder?' · 색인 폴더 '+data.folder:' · 연결한 색인 없음');
+   if(data.stale)info.className='warning';
+   if(folder&&!folder.value&&data.folder)folder.value=data.folder;
+  }).catch(()=>{if(info.isConnected)info.textContent+=' · 색인 경로 확인 필요';});
+ }
 }
 function showResult(){
  if(!result)return;
@@ -256,6 +271,8 @@ function showResult(){
   $('#modal audio').src=result.audio;
   return;
  }
+ if(result.kind==='whisper'&&result.segments?.length)summary+=btn('transcript',icon('play',15)+'구간별 듣기와 교정','secondary')+
+  '<p class="helper">'+(result.edited?'교정된 본문입니다. ':'')+'자료함에는 시간과 원문·교정본을 보관합니다. 녹음 파일은 저장하지 않습니다.</p>';
  modal(result.title,summary+`<pre class="read">${esc(result.body)}</pre>`,ib('copy-result','copy','결과 복사')+ib('download-result','download','결과 다운로드')+btn('keep','자료함에 저장','secondary')+btn('use','저장 후 첨부','primary'),true);
 }
 const saveAs=(filename,txt)=>{
@@ -266,8 +283,13 @@ async function sync(){
  S=await api('state');
  if(filter)fetched=(await api('find',{query:filter})).items;
 }
-async function storeNote(title,body,kind='note',attach=true){
- const {id}=await api('save',{title,body,kind});await sync();
+async function storeNote(title,body,kind='note',attach=true,media=null){
+ const info={title,body,kind};
+ if(kind==='whisper'&&media?.segments?.length&&media.recording_sha256){
+  info.recording={segments:media.segments,corrections:media.corrections||media.segments.map(x=>x.text.trim()),recording_sha256:media.recording_sha256};
+  delete info.body;
+ }
+ const {id}=await api('save',info);await sync();
  if(attach&&ids.length<20){ids.push(id);tableChoice=null;}
  closeModal();draw();toast(ids.includes(id)?'공유 자료함에 저장하고 대화에 첨부했습니다.':'공유 자료함에 저장했습니다.');
 }
@@ -302,10 +324,14 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function run(op,req,existing){
  if(busy)throw Error('진행 중인 작업이 있습니다.');
  const selectedAtStart=model,dialog=$('#modal .dialog-head');
+ const voiceVersion=window.deskWorkbench?.beginVoice(op,req.read_aloud);
  busy={op,...req,started:Date.now()};paintJob();
  let id;
  try{
-  id=existing||(await api(op,req)).id;if(op!=='temporary')sessionStorage.task=id;
+  const accepted=existing?{id:existing}:await api(op,req);
+  id=accepted.id;
+  if(!existing&&op==='chat'&&accepted.voice_key)window.deskWorkbench?.accept(accepted,voiceVersion);
+  if(op!=='temporary')sessionStorage.task=id;
   if(dialog&&dialog===$('#modal .dialog-head'))closeModal();
   busy.id=id;
   if(op==='chat'){
@@ -334,6 +360,7 @@ async function run(op,req,existing){
   pending='';if(op!=='temporary')await sync();
   if(job.result.cancelled){
    if(op==='chat'&&!draft)draft=req.question||'';
+   if(op==='chat')window.deskWorkbench?.stopVoice();
    toast(op==='evaluate'?'평가를 중지했습니다. 저장한 문항은 같은 평가에서 이어갈 수 있습니다.':op==='compare'?'비교를 중지했습니다.':'응답을 중지했습니다. 미완성 답변은 저장하지 않았습니다.');return;
   }
   if(job.result.error)throw Error(job.result.error);
@@ -347,13 +374,17 @@ async function run(op,req,existing){
     modal('임시 답변','<pre class="read" id="temporary-response">'+esc(job.result.text)+'</pre>',btn('close','닫기','primary'),true);
     const response=$('#temporary-response');
     $('#modal').addEventListener('close',()=>response.remove(),{once:true});
+  }else if(op==='probe'){
+    await assistAction('capabilities');
+  }else if(op==='verify_reference'){
+    window.deskWorkbench.reportSource(job.result);
   }else if(op==='compare'){
     result={kind:'compare',title:'모델별 독립 답변과 검토',body:jobReport(job.result)};
     showResult();
   }else if(op==='tool'||op==='evaluate'){
     const kind=op==='evaluate'?'evaluate':req.action;
     const evaluator=['bench','evaluate'].includes(kind)?' · '+models[req.model].title:'';
-    result={kind,title:tools[kind][0]+evaluator+' · '+date(Date.now()),body:job.result.text||'',audio:job.result.audio};
+    result={kind,title:tools[kind][0]+evaluator+' · '+date(Date.now()),body:job.result.text||'',audio:job.result.audio,segments:job.result.segments,recording_sha256:job.result.recording_sha256};
     showResult();
   }else{
     if(op==='start'&&model===selectedAtStart&&model!==req.model){model=req.model;chooseEffort();}
@@ -376,7 +407,7 @@ async function start(k){
 }
 function chatRequest(){
  return {model,mode,project,options:chatOptions(),thread:page==='home'&&!editing?0:thread,
-  ids:[...ids],effort,question:draft,...requestExtras()};
+  ids:[...ids],effort,question:draft,...requestExtras(),...(window.deskWorkbench?.armed()?{read_aloud:true}:{})};
 }
 function sendState({image,...request}){
  // 이미지 객체는 교체만 하므로 큰 원문을 두 번 직렬화하지 않고 별도로 비교한다.
@@ -406,6 +437,7 @@ async function send(){
  await run('chat',request);
 }
 async function handle(a,k){
+ if(window.deskWorkbench&&await window.deskWorkbench.action(a,k))return;
  if(busy?.op==='chat'&&['new','thread','chat-with','talk','use-item','delete-thread'].includes(a))throw Error('응답이 완료된 후 대화를 변경할 수 있습니다.');
  switch(a){
  case 'toggle-menu':document.body.classList.toggle('show-menu');break;
@@ -435,7 +467,7 @@ async function handle(a,k){
  case 'save-note':await storeNote($('#note-title').value,$('#note-body').value);break;
  case 'read':{
   const item=await api('read',{id:k});
-  modal(item.title,'<pre class="read">'+esc(item.body)+'</pre>',ib('download','download','다운로드',k)+btn('use-item','대화에 첨부','primary',k),true);break;
+  modal(item.title,'<pre class="read">'+esc(item.body)+'</pre>',(item.recording?btn('saved-transcript','구간·원문 보기','secondary',k):'')+ib('download','download','다운로드',k)+btn('use-item','대화에 첨부','primary',k),true);break;
  }
  case 'use-item':if(!ids.includes(Number(k)))setAttachment(Number(k));go('chat');break;
  case 'copy-answer':await navigator.clipboard.writeText(turns[k].answer);toast('답변을 복사했습니다.');break;
@@ -449,6 +481,11 @@ async function handle(a,k){
   if(a!=='queue-add'&&result&&!confirm('이전 도구의 미저장 결과를 교체할까요?'))return;
   const args={action:k,path:$('#tool-path')?.value.trim().replace(/^"|"$/g,''),ocr:!!$('#ocr')?.checked,query:$('#query')?.value.trim(),
    url:$('#tool-url')?.value.trim(),text:$('#speech')?.value,model:$('#eval-model')?.value,top_p:$('#top-p')?.value,effort};
+  if(k==='whisper')args.playback_metadata=true;
+  if(k==='qmd_index'||k==='qmd_search'){
+   if($('#index-scope')?.dataset.project!==project)throw Error('프로젝트가 바뀌었습니다. 도구를 다시 열어 주세요.');
+   args.project=project;
+  }
   if(k==='bge'){
     args.ids=Array.from(document.querySelectorAll('.matcheck:checked'),e=>Number(e.value));
     if(!args.ids.length||args.ids.length>20)throw Error('자료를 1~20개 선택하세요.');
@@ -475,7 +512,7 @@ async function handle(a,k){
  case 'result':showResult();break;
  case 'discard':result=null;paintJob();break;
  case 'copy-result':await navigator.clipboard.writeText(result.body);toast('결과를 복사했습니다.');break;
- case 'use':case 'keep':if(a==='use'&&ids.length>=20)throw Error('첨부 한도 20개입니다. 자료함에 먼저 저장하세요.');await storeNote(result.title,result.body,result.kind,a==='use');result=null;if(a==='use')go('chat');else paintJob();break;
+ case 'use':case 'keep':if(a==='use'&&ids.length>=20)throw Error('첨부 한도 20개입니다. 자료함에 먼저 저장하세요.');await storeNote(result.title,result.body,result.kind,a==='use',result);result=null;if(a==='use')go('chat');else paintJob();break;
  case 'folder-path':case 'file-path':{
   const input=$('#'+k);const r=await api('browse',{file:a==='file-path'});if(r.path)input.value=r.path;break;
  }
@@ -509,7 +546,7 @@ async function handle(a,k){
  default:if(!await assistAction(a,k)&&!await workspaceAction(a,k))await studioAction(a,k);break;
  case 'quit':
   if(confirm('제어센터와 여기서 시작한 모델을 종료할까요?')){
-    await api('quit');clearInterval(timer);document.body.innerHTML='<div class="empty"><h2>제어센터를 종료했습니다.</h2><p>이 탭을 닫아도 됩니다.</p></div>';
+    window.deskWorkbench?.stopVoice();await api('quit');clearInterval(timer);document.body.innerHTML='<div class="empty"><h2>제어센터를 종료했습니다.</h2><p>이 탭을 닫아도 됩니다.</p></div>';
   }
  }
 }

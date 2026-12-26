@@ -1,7 +1,7 @@
 'use strict';
 // 비교는 현재 질문과 선택한 공유 자료만 사용하며 대화 기록을 바꾸지 않는다.
 let qwenChoice=null, tableChoice=null,calcVersion=0;
-const stoppable = task => ['chat','evaluate','compare','temporary'].includes(task?.op);
+const stoppable = task => ['chat','evaluate','compare','temporary','verify_reference','probe'].includes(task?.op);
 function jobReport(data){
  const parts=data.results.map(r=>[
   models[r.model].title+(r.error?' · 오류':' · 전환 '+fmt(r.switch)+'초 · 응답 '+fmt(r.seconds)+'초'),
@@ -44,6 +44,11 @@ async function assistAction(a,k){
   if(!question)throw Error('질문을 입력하세요.');
   await run('temporary',{model,effort,question});break;
  }
+ case 'probe':{
+  if(busy)throw Error('처리 중인 작업이 끝난 후 검사하세요.');
+  if(!confirm(models[k].title+'에 합성 질문과 형식 확인 요청을 보낼까요? 대화와 기억을 사용하지 않으며 실행 중인 모델의 캐시가 바뀔 수 있습니다.'))break;
+  await run('probe',{model:k,approved:true});break;
+ }
  case 'capabilities':{
   const snap=await api('capabilities');
   const rows=modelIds.map(name=>{
@@ -53,7 +58,15 @@ async function assistAction(a,k){
     '이미지 '+(x.vision==null?'미확인':x.vision?'지원 표시':'지원 안 함'),
     '문맥 '+(x.context_tokens?fmt(x.context_tokens)+'토큰':'미확인')];
    if(name==='qwen')fields.push('LoRA 등록 '+(x.adapter_registry==null?'미확인':x.adapter_registry+'개'));
-   return '<h3>'+esc(models[name].title)+'</h3><p class="helper">'+fields.join(' · ')+'</p>';
+   if(x.observed){
+    const o=x.observed;
+    fields.push('계수 '+(o.count_matches==null?'미확인':o.count_matches?'일치':'불일치'),
+      '형식 제약 '+(o.schema==null?'미확인':o.schema?'확인':'확인 실패'),
+      '진행률 '+(o.progress?'수신':'미확인'));
+    if(o.context_tokens&&!x.context_tokens)fields[3]='문맥 '+fmt(o.context_tokens)+'토큰';
+   }
+   const control=x.managed&&x.engine_online?btn('probe','기능 검사','link',name):'';
+   return '<div class="title-row"><h3>'+esc(models[name].title)+'</h3>'+control+'</div><p class="helper">'+fields.join(' · ')+'</p>';
   });
   modal('실행 상태와 용량',rows.join('')+'<p class="helper">가중치 용량은 확인된 GGUF 파일 크기의 합입니다. 실제 실행에는 KV 캐시와 작업 메모리가 추가로 필요합니다. 모델이 제공하지 않는 값은 미확인으로 둡니다.</p>',btn('close','닫기','primary'));break;
  }
@@ -86,6 +99,7 @@ async function assistAction(a,k){
   if(!unchanged())break;
   const labels={reason:'추론·검증',code:'코드 분석',extract:'추출·정리',chat:'일반 대화'};
   const body='<p>'+labels[route.kind]+' · '+esc(route.basis)+'</p><h3>'+models[route.model].title+' · '+esc(route.effort)+'</h3>'+
+   '<p class="helper">동일 조건 비교 '+Number(route.paired_count||0)+'문항'+(route.hold_reason?' · '+esc(route.hold_reason):'')+'</p>'+
    '<p class="helper">선택한 모델로 직접 보낼 수 있습니다. 세 모델 비교는 현재 질문과 공유 자료만 순서대로 전달하고 실행 중이던 모델을 복원합니다. 대화 이력, 파일, 이미지, 검색어는 전달하지 않습니다.</p>'+
    toggle('synthesize','검토 모델이 다른 모델의 답변에서 수치와 근거 교차 검토',true);
   modal('모델 추천과 비교',body,btn('close','닫기','secondary')+btn('run-compare','세 모델 비교','secondary')+

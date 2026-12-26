@@ -37,6 +37,14 @@ def check(page,case,url):
     click('nav','settings')
     click('capabilities')
     page.locator('dialog').filter(has_text='GGUF').wait_for()
+    def ignores_schema(*args,response_schema=None,**kwargs):
+        return case.reply(*args,**kwargs)
+    case.hosts.chat.side_effect=ignores_schema
+    click('probe','qwen')
+    page.locator('dialog[open]').filter(has_text='형식 제약 확인 실패').wait_for()
+    case.hosts.chat.side_effect=case.reply
+    assert case.desk.probes['qwen']['schema'] is False
+    assert not case.desk.db.summary()['threads']
     click('close')
     click('nav','home')
     click('private-ask')

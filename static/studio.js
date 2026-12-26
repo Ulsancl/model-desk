@@ -86,15 +86,16 @@ function answerText(text){
 }
 function turnDetails(t){
  const d=t.details||{},refs=d.references||[],steps=d.steps||[];
- const links=refs.map(r=>{
+ const links=refs.map((r,index)=>{
   const label=esc(r.title);
   const link=/^https:\/\/[^\s]+$/i.test(r.url||'')?`<a target="_blank" rel="noreferrer noopener" href="${esc(r.url)}">${label} ↗</a>`:label;
-  return `<li>${link}<div>${esc(r.excerpt)}</div></li>`;
+  const check=/^https:\/\/[^\s]+$/i.test(r.url||'')?btn('read-source','검색 발췌와 원문 대조','link',t.id+'-'+index):'';
+  return `<li>${link}<div>${esc(r.excerpt)}</div>${check}</li>`;
  }).join('');
  const info=(steps.length?`<details class="activity"><summary>작업 내역 · ${steps.length}단계</summary><ol>${steps.map(x=>'<li>'+esc(x)+'</li>').join('')}</ol></details>`:'')+
  (links?`<details class="evidence"><summary>참고 자료 · ${refs.length}개</summary><ol>${links}</ol></details>`:'');
  return `${d.compacted?'<small class="summary-mark">앞선 대화 요약 사용</small>':''}${d.warning?'<div class="warning">'+esc(d.warning)+'</div>':''}<small class="muted metrics">${d.mode?modes[d.mode][0]+' · '+esc(d.effort?.toUpperCase())+' · ':''}${fmt(t.seconds)}초 · 출력 ${fmt(t.completion)} 토큰</small>
- <small class="muted metrics">${telemetry(t)}</small>${auditTrail(t,turns.indexOf(t))}${info}
+ <small class="muted metrics">${telemetry(t)}</small>${auditTrail(t,turns.indexOf(t))}${window.deskWorkbench?.traceDetails(t)||''}${info}
  ${d.edit?btn('review',icon('file-code-2',16)+'변경 전후 보기','secondary review',d.edit):''}`;
 }
 function projectReset(path){
@@ -142,6 +143,7 @@ async function studioAction(a,k){
  case 'cancel':{
   if(!busy?.id||!stoppable(busy)||busy.cancelling)break;
   const id=busy.id;
+  if(busy.op==='chat')window.deskWorkbench?.stopVoice();
   const current=()=>busy?.id===id&&stoppable(busy)&&busy.active!==false&&!busy.saved;
   if(!current())break;
   try{await api('cancel',{id});}
@@ -194,6 +196,7 @@ function clearSent(){
  tableChoice=null;files=[];picture=null;editing=null;compact=false;loadingImage=0;
 }
 function resetExtras(){
+ window.deskWorkbench?.stopVoice();
  qwenChoice=null;clearSent();contextInfo=null;web=qmd=serena=false;provider='';query='';treeCache=null;hideSuggestions();
 }
 function checkExtras(){
@@ -213,7 +216,7 @@ function pastSources(t){
 function additions(){
  if(pending)return '';
  const branch=editing?`<div class="fork-note">${icon('git-fork',16)}<span>${editing.index+1}번째 질문 수정 · 새 대화로 이어집니다.</span>${btn('cancel-branch','수정 취소','link')}</div>`:'';
- const photo=picture?`<div class="preview">${btn('enlarge',`<img src="${picture.url}" alt="첨부 이미지">`,'thumbnail')}<span>${esc(picture.name)}<small>${model==='glimmer'?'이 모델은 이미지를 지원하지 않습니다.':'이번 질문에만 첨부'}</small></span>${ib('remove-picture','x','이미지 제거')}</div>`:'';
+ const photo=picture?`<div class="preview">${btn('enlarge',`<img src="${picture.url}" alt="첨부 이미지">`,'thumbnail')}<span>${esc(picture.name)}<small>${model==='glimmer'?'이 모델은 이미지를 지원하지 않습니다.':'이번 질문에만 첨부'}</small></span>${picture.original?btn('original-picture','원본 복원','link'):picture.photos.length===1?btn('crop-picture','영역 확대','link'):''}${ib('remove-picture','x','이미지 제거')}</div>`:'';
  const paths=files.map((p,i)=>btn('remove-file',icon('file-code-2',15)+'<span>'+esc(p)+'</span>'+icon('x',13),'chip',i,'파일 첨부 해제 · '+p)).join('');
  const note=compact&&hasHistory()?`<div class="fork-note">${icon('layers-3',15)}이전 대화를 요약한 뒤 답변합니다.${ib('compact','x','요약 취소')}</div>`:'';
  return branch+note+photo+paths;
@@ -274,6 +277,7 @@ function quickControls(){
  ${btn('memories',icon('notebook-text',15)+'공통 기억'+(n&&S.prefs?.memory?' '+n:''),'quick')}
  ${btn('recommend',icon('cpu',14)+'모델 비교','quick')}
  ${btn('private-ask',icon('message-square',14)+'임시 질문','quick')}
+ ${window.deskWorkbench?.voiceButton()||''}
  ${model==='qwen'?btn('adapter',esc(qwenChoice?.adapter||'LoRA'),'quick'):''}
  ${mode==='docs'&&ids.length===1?btn('table',icon('sliders-horizontal',14)+'표 계산','quick'):''}
  ${mode==='docs'&&tableChoice&&ids.length===1&&tableChoice.id===ids[0]?btn('clear-plan','지정 조건 해제','quick chosen'):''}

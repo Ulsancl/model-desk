@@ -233,7 +233,23 @@ class Integrations:
         if action == 'whisper':
             data['model'] = (local_path(prefs['whisper'],('.bin',)) if prefs['whisper']
                              else _weights(self.root/'models','ggml-base.bin',cancel))
-            return transcript(self._worker(data, cancel))
+            # A reselected local recording must match the original before seeking.
+            def fingerprint():
+                h=hashlib.sha256()
+                with Path(data['path']).open('rb') as source:
+                    for block in iter(lambda:source.read(1024**2),b''):
+                        check_cancel(cancel)
+                        h.update(block)
+                return h.hexdigest()
+            if req.get('playback_metadata') is not True:
+                return transcript(self._worker(data,cancel))
+            original=fingerprint()
+            answer=transcript(self._worker(data,cancel))
+            if answer.get('segments'):
+                if fingerprint()!=original:
+                    raise ValueError('받아쓰기 중 녹음 파일이 바뀌었습니다. 다시 선택하세요.')
+                answer['recording_sha256']=original
+            return answer
         if action == 'piper':
             text = req['text'].strip()
             if not 1 <= len(text) <= 1500:

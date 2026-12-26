@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from workflows import EFFORTS, check_cancel, user_text, system_prompt, budget
 from assistant_tools import AutoTools
-from review_run import recommend
+from review_run import recommend, routing_samples
 
 
 def _digest(data):
@@ -18,10 +18,25 @@ def _expected(case):
     return case.get('answer', case.get('gold_answer', ''))
 
 
-def _key(scope, config, questions, answers):
+def _key(scope, config, questions, answers, fingerprints=None):
     # 추천 시 본문·설정 원문 없이도 완료된 문항과 정답을 파일명에 대조할 수 있게 한다.
     grading = [(q.get('qa_id'), q.get('question'), a) for q, a in zip(questions, answers, strict=True)]
-    return _digest(['assessment-v2', scope, config, grading])
+    if fingerprints is None:
+        return _digest(['assessment-v2', scope, config, grading])
+    return _digest(['assessment-v3', scope, config, grading, fingerprints])
+
+
+def _model_input(question, context):
+    if not isinstance(context, str):
+        raise ValueError('문항 본문을 문자열로 입력하세요.')
+    return [dict(role='user', content=f"다음 자료에 근거해 답만 짧게 적으세요.\n{context}\n\n질문: {question}")]
+
+
+def _fingerprint(case, shared, settings_hash):
+    # 순서·묶음이 달라도 동일 입력은 한 번만 센다. 답안은 추론 입력에서 분리한다.
+    messages = _model_input(case['question'], shared or case.get('context', ''))
+    return dict(input_hash=_digest(messages), settings_hash=settings_hash,
+                case_hash=_digest([case.get('qa_id'), case['question'], _expected(case)]))
 
 
 def _config(source):
@@ -90,7 +105,15 @@ def _load(checkpoint, req=None):
         hit = _grade(expected, row.get('answer'))
         if row['match'] is not hit or row.get('kind') != recommend(row.get('question'))['kind']:
             raise ValueError('평가 기록의 채점 결과나 문항 유형이 다릅니다.')
-    if status == '완료' and _key(data.get('scope'), config, rows, [r['expected'] for r in rows]) != data['key']:
+    fingerprints = None
+    fields = ('input_hash', 'settings_hash', 'case_hash')
+    if any(field in r for r in rows for field in fields):
+        fingerprints = [{k: r.get(k) for k in fields} for r in rows]
+        if any(r['pathway'] != 'model' or r.get('case_hash') != _digest(
+                [r.get('qa_id'), r['question'], r['expected']]) for r in rows):
+            raise ValueError('평가 기록의 문항 식별 정보가 다릅니다.')
+    if status == '완료' and _key(data.get('scope'), config, rows, [r['expected'] for r in rows],
+                               fingerprints) != data['key']:
         raise ValueError('평가 기록과 원래 문항 구성이 다릅니다.')
     if data.pop('checksum', None) != _digest(data):
         raise ValueError('평가 기록의 내용이 변경되었습니다.')
@@ -104,10 +127,22 @@ def run(desk, req, shared):
     cases = req['cases']
     # 이전 형식은 응답 변경을 검출할 수 없어 원본을 보존하고 새 파일에서 평가한다.
     scope = _digest([shared, cases, desk.cfg, req.get('qwen_profile')])
-    key = _key(scope, _config(req), cases, [_expected(case) for case in cases])
-    checkpoint = desk.db.path.parent/'evaluations'/(key+'.json')
+    answers = [_expected(case) for case in cases]
+    key = _key(scope, _config(req), cases, answers)
+    folder = desk.db.path.parent/'evaluations'
+    checkpoint = folder/(key+'.json')
     resume = req.get('resume') is True
+    fingerprints = None
+    # 기존 v2 기록은 같은 파일에서 재개한다. 입력 해시가 없는 행은 추천에서 제외한다.
+    if path == 'model' and resume and not checkpoint.is_file():
+        settings_hash = _digest([desk.cfg, req.get('qwen_profile')])
+        fingerprints = [_fingerprint(c, shared, settings_hash) for c in cases]
+        key = _key(scope, _config(req), cases, answers, fingerprints)
+        checkpoint = folder/(key+'.json')
     rows = _load(checkpoint, req)['rows'] if resume and checkpoint.is_file() else []
+    if fingerprints is not None and any(
+            row.get(k) != v for row, fp in zip(rows, fingerprints) for k, v in fp.items()):
+        raise ValueError('저장된 평가 입력 또는 설정이 다릅니다.')
 
     def save(status, **extra):
         if resume:
@@ -124,7 +159,7 @@ def run(desk, req, shared):
                 raise ValueError('문항 본문을 문자열로 입력하세요.')
             evidence = []
             if path == 'model':
-                messages=[dict(role='user', content=f"다음 자료에 근거해 답만 짧게 적으세요.\n{context}\n\n질문: {question}")]
+                messages = _model_input(question, context)
             else:
                 # 사용자 대화, 메모, 프로젝트·웹 접근 없이 실제 모드의 문서 계산과 발췌를 사용.
                 doc = [dict(title='평가 자료',body=context)] if context else []
@@ -142,7 +177,8 @@ def run(desk, req, shared):
             expected = _expected(case)
             rows.append(dict(model=req['model'],qa_id=case.get('qa_id'),question=question,expected=expected,
                              answer=reply['text'],match=_grade(expected, reply['text']),seconds=seconds,
-                             effort=req['effort'],pathway=path,kind=recommend(question)['kind'],evidence=evidence))
+                             effort=req['effort'],pathway=path,kind=recommend(question)['kind'],evidence=evidence,
+                             **(fingerprints[i] if fingerprints is not None else {})))
         except Exception as exc:
             cancelled = isinstance(exc, InterruptedError) or desk.cancel.is_set()
             save('중단' if cancelled else '실패', error=str(exc)[:250])
@@ -151,24 +187,33 @@ def run(desk, req, shared):
     return {'text':json.dumps(rows,ensure_ascii=False,indent=2), 'checkpoint':key if resume else None}
 
 
-def records(directory):
+def _completed_rows(folder):
+    with os.scandir(folder) as files:
+        for entry in files:
+            try:
+                if (not entry.name.lower().endswith('.json') or not entry.is_file(follow_symlinks=False)
+                        or entry.stat().st_size > 20*1024**2):
+                    continue
+                item = _load(Path(entry.path))
+                if item['status'] == '완료' and item['rows'][0]['pathway'] == 'model':
+                    yield from item['rows']
+            except (OSError, ValueError, RecursionError):
+                continue
+
+
+def records(directory, *, stream=False):
+    """기존 진단용 원본 조회는 목록을 반환하고, 추천은 파일별로 읽는다."""
     folder = directory/'evaluations'
     if not folder.is_dir():
         return []
-    records = []
-    files=[]
-    for path in folder.glob('*.json'):
-        try:
-            info=path.stat()
-            if not path.is_symlink() and info.st_size <= 20*1024**2:
-                files.append((info.st_mtime_ns,path))
-        except OSError:
-            continue
-    for _,path in sorted(files,reverse=True)[:20]:
-        try:
-            item = _load(path)
-            if item['status'] == '완료' and item['rows'][0]['pathway'] == 'model':
-                records.extend(item['rows'])
-        except (OSError, ValueError, RecursionError):
-            continue
-    return records
+    rows = _completed_rows(folder)
+    return rows if stream else list(rows)
+
+
+def routing_records(directory, cfg):
+    """파일 수나 수정 시각에 관계없이 현재 기본 프로필의 공통 표본을 찾는다."""
+    rows = records(directory, stream=True)
+    if not rows:
+        return []
+    settings = _digest([cfg, None])
+    return routing_samples(row for row in rows if row.get('settings_hash') == settings)

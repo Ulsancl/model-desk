@@ -24,6 +24,7 @@ MODES = ("chat", "deep", "code", "research", "docs", "agent")
 TESTS = ("syntax", "unittest", "pytest", "node")
 HELP = """질문을 입력하면 웹과 같은 대화 기록에 저장됩니다. 생성 중 Ctrl+C로 중지합니다.
   /model [qwen|mistral|glimmer]       상태 보기 또는 모델 선택 및 시작
+  /probe                              현재 모델의 계수·진행률·스키마 확인
   /once 질문 · /capabilities          기록 없는 임시 질문 또는 모델 상태 확인
   /queue · /queue next               평가 대기열 보기 또는 다음 평가 승인
   /route 질문 · /compare 질문         추천 또는 세 모델의 독립 답변과 교차 검토
@@ -51,6 +52,7 @@ HELP = """질문을 입력하면 웹과 같은 대화 기록에 저장됩니다.
   /speak on|off                     다음 답변 한 번만 문장별 낭독 또는 취소 (Windows, 오프라인 Piper)
   /crawl4ai URL · /playwright URL    공개 웹페이지 본문 또는 접근성 정보 읽기
   /searxng 검색어                     로컬 SearXNG로 즉시 검색
+  /qmd-index [폴더]                  이 프로젝트의 색인 경로 확인 또는 갱신
   /qmd [off]    /serena [off]        다음 한 번만 색인 또는 프로젝트 심볼 조회
   /review [ID]   /apply [ID]   /undo [ID]   수정안 검토, 적용, 복원
   /test syntax|unittest|pytest|node  승인 후 프로젝트 검사
@@ -342,7 +344,7 @@ class Terminal:
             except KeyboardInterrupt:
                 if speech:
                     speech.cancel()
-                if op not in ('chat','evaluate','compare','temporary') or interrupted:
+                if op not in ('chat','evaluate','compare','temporary','probe') or interrupted:
                     raise RuntimeError("대기만 종료했습니다. 웹에서 진행 상태를 확인하세요.")
                 interrupted = True
                 self.api("cancel", id=token)
@@ -636,6 +638,9 @@ class Terminal:
                 raise ValueError('한 번만 보낼 질문을 입력하세요.')
             say('제어센터 대화·성능 기록, 기억과 첨부를 사용하지 않습니다. 터미널 기록과 엔진 캐시는 별도입니다.')
             say(self.run('temporary',question=arg,model=self.model,effort=self.effort)['text'])
+        elif op == 'probe':
+            if approve('현재 모델에 합성 질문을 보내 기능을 확인합니다. 대화에는 저장하지 않으며 모델 캐시가 바뀔 수 있습니다.'):
+                say(json.dumps(self.run('probe',model=self.model,approved=True),ensure_ascii=False,indent=2))
         elif op == 'capabilities':
             say(json.dumps(self.api('capabilities'),ensure_ascii=False,indent=2))
         elif op == 'queue':
@@ -698,6 +703,13 @@ class Terminal:
             self.connect(arg)
         elif op in ("memory", "review", "apply", "undo", "test"):
             self.project_action(op, arg)
+        elif op == "qmd-index":
+            if not arg:
+                info=self.api("qmd_status",project=self.project)
+                say('재색인 필요 · '+info['reason'] if info.get('stale') else 'QMD 색인 · '+(info.get('folder') or '연결한 색인 없음'))
+            elif approve("선택한 폴더의 Markdown 파일을 이 프로젝트에 색인합니다. 처음에는 도구와 임베딩 모델을 내려받습니다."):
+                row=self.run("tool",action="qmd_index",path=arg.strip('"'),project=self.project)
+                say(row['text'])
         elif op in ("qmd", "serena"):
             self.one_shot(op, arg)
         elif op == "attach":

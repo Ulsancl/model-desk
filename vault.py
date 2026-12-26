@@ -64,6 +64,8 @@ class Vault:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL UNIQUE, updated INTEGER);
                 CREATE TABLE IF NOT EXISTS materials(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, kind TEXT, body TEXT, created INTEGER);
+                CREATE TABLE IF NOT EXISTS recording_notes(
+                    material INTEGER PRIMARY KEY REFERENCES materials(id) ON DELETE CASCADE, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS threads(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, updated INTEGER);
                 CREATE TABLE IF NOT EXISTS turns(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, thread INTEGER REFERENCES threads(id) ON DELETE CASCADE,
@@ -161,7 +163,26 @@ class Vault:
             rows = groups[_existing_key(groups, int(pk))]
             db.executemany('DELETE FROM memories WHERE id=?', [(row['id'],) for row in rows])
 
-    def save(self, title, body, kind='note'):
+    def save_transcript(self, title, recording):
+        """Save time-aligned text only. The original media always stays with the user."""
+        from integrations import transcript, _timecode
+        if not isinstance(recording,dict) or set(recording)!={'segments','corrections','recording_sha256'}:
+            raise ValueError('구간 저장 형식이 잘못되었습니다.')
+        segments=recording['segments']
+        corrections=recording['corrections']
+        digest=recording['recording_sha256']
+        if (not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest)
+                or not isinstance(segments,list) or not 1<=len(segments)<=10000
+                or not isinstance(corrections,list) or len(corrections)!=len(segments)
+                or any(not isinstance(line,str) or len(line)>5000 for line in corrections)):
+            raise ValueError('녹음 확인값과 구간별 교정문을 확인하세요.')
+        packet=json.dumps(dict(count=len(segments), segments=segments),ensure_ascii=False)
+        transcript('WHISPER1\n'+packet)
+        body='\n'.join(f"[{_timecode(row['start_ms'])}–{_timecode(row['end_ms'])}] {line}"
+                       for row,line in zip(segments,corrections))
+        return self.save(title,body,'whisper',recording=recording)
+
+    def save(self, title, body, kind='note', *, recording=None):
         if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
             raise ValueError('제목과 내용이 모두 필요합니다.')
         if len(body.encode()) > 8 * 1024**2:
@@ -170,6 +191,11 @@ class Vault:
             pk = db.execute('INSERT INTO materials(title,kind,body,created) VALUES(?,?,?,?)',
                             (title.strip()[:180], kind, body, time.time_ns() // 1000000)).lastrowid
             search_index.update(db, pk, body)
+            if recording is not None:
+                data=json.dumps(recording,ensure_ascii=False,separators=(',',':'))
+                if kind!='whisper' or len(data.encode())>8*1024**2:
+                    raise ValueError('받아쓰기 원문과 교정본 합계는 최대 8 MiB입니다.')
+                db.execute('INSERT INTO recording_notes(material,data) VALUES (?,?)',(pk,data))
             return {'id': pk}
 
     def retrieve(self, query, ids, limit=5):
@@ -180,12 +206,17 @@ class Vault:
         with self.connection() as db:
             return search_index.verify_quote(db, hit, quote)
 
-    def material(self, pk):
+    def material(self, pk, *, with_recording=False):
         with self.connection() as db:
             row = db.execute('SELECT * FROM materials WHERE id=?', (int(pk),)).fetchone()
             if not row:
                 raise ValueError('자료를 찾을 수 없습니다.')
-            return dict(row)
+            result=dict(row)
+            if with_recording and result['kind']=='whisper':
+                saved=db.execute('SELECT data FROM recording_notes WHERE material=?',(int(pk),)).fetchone()
+                if saved:
+                    result['recording']=json.loads(saved['data'])
+            return result
 
     def delete(self, table, pk):
         if table not in ('threads', 'materials'):

@@ -1,13 +1,21 @@
 """로컬 전용 모델 추천 및 독립 대조. 일반 대화, 기억, 성능 DB에 기록하지 않는다."""
 from __future__ import annotations
+from contextlib import closing
+import hashlib
+from itertools import groupby
 import json
 import re
+import sqlite3
 import time
 
 from workflows import budget, check_cancel, user_text
 
 DEFAULTS = {'code':'qwen', 'reason':'mistral', 'extract':'glimmer', 'chat':'glimmer'}
 NAMES = ('qwen','mistral','glimmer')
+MIN_PAIRS = 5
+# 종전 20파일 × 20행의 예산을 유형별 공통 문항 수로 환산한다.
+MAX_PAIRS = 20 * 20 // len(NAMES)
+HASH = re.compile(r'[0-9a-f]{64}')
 # 마크다운 닫는 괄호와 URL 경로 안의 괄호 한 쌍을 구분한다.
 LINK = re.compile(r"""https?://(?:[^\s<>"'\x60\[\]()]|\([^\s<>()]*\))+""", re.I)
 CITATION = re.compile(r'\[\s*(?:자료\s*)?(\d+)\s*(?:[·—][^\]\r\n]*)?\]')
@@ -57,10 +65,114 @@ def _restore(desk, original):
         raise RuntimeError('비교 전과 실행 중인 모델이 다릅니다.')
 
 
+def _legacy_vectors(rows):
+    """이전 Python 호출자가 문항 순서를 맞춘 판정 벡터 전용. 체크포인트에는 적용하지 않는다."""
+    grades = {name: [] for name in NAMES}
+    for row in rows:
+        if row['model'] not in NAMES or type(row['match']) is not bool:
+            return {}, 0, None
+        grades[row['model']].append(row['match'])
+    if len({len(v) for v in grades.values()}) != 1:
+        return {}, 0, None
+    return grades, len(grades[NAMES[0]]), None
+
+
+def _effort(kind):
+    return 'high' if kind in ('reason', 'code') else 'low'
+
+
+def _target_hash(source, expected):
+    # 채점과 동일하게 공백과 복수 정답의 순서·중복을 무시한다. v3 파일 자체는 변경하지 않는다.
+    answers = expected if isinstance(expected, list) else [expected]
+    normalized = sorted({str(a).strip() for a in answers})
+    return hashlib.sha256(json.dumps([source, normalized]).encode()).hexdigest()
+
+
+def _votes(rows):
+    for r in rows:
+        name, kind = r.get('model'), r.get('kind')
+        if (not isinstance(kind, str) or kind not in DEFAULTS or name not in NAMES
+                or type(r.get('match')) is not bool or r.get('pathway') != 'model'
+                or r.get('effort') != _effort(kind)):
+            continue
+        settings, source, case = r.get('settings_hash'), r.get('input_hash'), r.get('case_hash')
+        if not all(isinstance(v, str) and HASH.fullmatch(v) for v in (settings, source, case)):
+            continue
+        # 원본에서는 정답으로 재시도를 구분하고, 정답 정보가 없는 이전 투영은 입력 단위로 대조한다.
+        target = _target_hash(source, r['expected']) if 'expected' in r else r.get('target_hash', source)
+        if isinstance(target, str) and HASH.fullmatch(target):
+            yield kind, settings, source, target, case, name, r['match']
+
+
+def _paired(votes, required):
+    """정렬된 판정에서 ID가 같은 공통 문항을 찾고 다른 ID의 재시도까지 대조한다."""
+    counts = {}
+    for key, attempts in groupby(votes, lambda v: v[:3]):  # 유형, 설정, 입력
+        selected = None
+        grades = {name: set() for name in required}
+        for target, retries in groupby(attempts, lambda v: v[3]):
+            outcomes = {name: set() for name in required}
+            common = None
+            # 일부 모델만 재시도한 ID의 판정도 보존하되, 서로 다른 ID끼리 누락을 메우지 않는다.
+            for case, rows in groupby(retries, lambda v: v[4]):
+                present = set()
+                for *_, name, hit in rows:
+                    present.add(name)
+                    outcomes[name].add(bool(hit))
+                if len(present) == len(required):
+                    common = case
+            if common is not None:
+                selected = target, common
+                for name in required:
+                    grades[name].update(outcomes[name])
+        if (selected and all(len(v) == 1 for v in grades.values())
+                and counts.get(key[:2], 0) < MAX_PAIRS):
+            counts[key[:2]] = counts.get(key[:2], 0) + 1
+            yield key, selected, {name: next(iter(v)) for name, v in grades.items()}
+
+
+def routing_samples(rows):
+    """임시 정렬에는 해시·유형·모델·판정만 둔다. 원문이나 전체 파일 목록을 쌓지 않는다."""
+    result = []
+    with closing(sqlite3.connect('')) as db:
+        db.execute('''CREATE TABLE votes (
+            kind, settings, input, target, question, model, hit,
+            PRIMARY KEY(kind, settings, input, target, question, model, hit)
+        ) WITHOUT ROWID''')
+        db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?,?,?,?,?)', _votes(rows))
+        ordered = db.execute('SELECT * FROM votes ORDER BY kind,settings,input,target,question,model,hit')
+        for (kind, settings, source), (target, case), grades in _paired(ordered, NAMES):
+            result.extend(dict(model=name, kind=kind, match=hit, pathway='model', effort=_effort(kind),
+                               settings_hash=settings, input_hash=source, target_hash=target, case_hash=case)
+                          for name, hit in grades.items())
+    return result
+
+
+def _samples(records, kind, effort):
+    """세 모델의 공통 입력만 한 표씩 집계한다. 재시도 판정이 충돌하면 제외한다."""
+    rows = [r for r in records if isinstance(r, dict) and r.get('kind') == kind]
+    if rows and all(r.keys() == {'kind', 'model', 'match'} for r in rows):
+        return _legacy_vectors(rows)
+
+    votes = sorted(_votes(r for r in rows if r.get('effort') == effort))
+    available = {v[-2] for v in votes}
+    diagnostic = len(available) == 1 and any('question' in r for r in rows)
+    required = available if diagnostic else NAMES
+    grades = {name: [] for name in required}
+    selected = None
+    for (_, settings, _), _, hits in _paired(votes, required):
+        if selected is not None and settings != selected:
+            return {}, 0, '여러 설정의 평가 결과가 있어 비교할 설정을 하나로 정할 수 없습니다.'
+        selected = settings
+        for name, hit in hits.items():
+            grades[name].append(hit)
+    return grades, 0 if diagnostic else len(grades[NAMES[0]]), None
+
+
 def recommend(question, overrides=None, records=()):
     if not isinstance(question, str) or not question.strip():
         raise ValueError('질문을 입력하세요.')
-    if not isinstance(overrides or {}, dict):
+    if overrides is not None and not isinstance(overrides, dict):
         raise ValueError('모델 규칙을 확인하세요.')
     text = question[:16000].casefold()
     if re.search(r'코드|함수|디버깅|프로젝트|오류|테스트|\.py\b|python|typescript|traceback|refactor', text):
@@ -74,27 +186,31 @@ def recommend(question, overrides=None, records=()):
     rule = (overrides or {}).get(kind)
     if rule is not None and rule not in NAMES:
         raise ValueError('라우팅 모델을 확인하세요.')
-    scores = {}
-    for name in NAMES:
-        samples = [r['match'] for r in records if r.get('model') == name and
-                   r.get('kind') == kind and type(r.get('match')) is bool]
-        if len(samples) >= 5:
-            scores[name] = sum(samples)/len(samples)
+    effort = _effort(kind)
+    grades, count, hold = _samples(records, kind, effort)
+    scores = {name: sum(hits)/len(hits) for name, hits in grades.items() if len(hits) >= MIN_PAIRS}
     model = rule or DEFAULTS[kind]
     basis = '사용자 지정' if rule else '작업 유형 기본값'
-    if not rule and len(scores) == 3 and len(set(scores.values())) > 1:
-        model = max((model, *NAMES), key=scores.get)
+    if rule:
+        hold = '사용자 지정 규칙을 우선합니다.'
+    elif count < MIN_PAIRS:
+        hold = hold or f'같은 문항·입력·설정으로 세 모델을 모두 채점한 표본이 {MIN_PAIRS}건 미만입니다.'
+    elif list(scores.values()).count(max(scores.values())) > 1:
+        hold = '최고 정답률이 동점입니다.'
+    else:
+        model = max(scores, key=scores.get)
         basis = '로컬 평가 기록'
-    effort = 'high' if kind in ('reason','code') else 'low'
-    return dict(kind=kind, model=model, effort=effort, basis=basis, scores=scores)
+        hold = None
+    return dict(kind=kind, model=model, effort=effort, basis=basis, scores=scores,
+                paired_count=count, minimum_samples=MIN_PAIRS, hold_reason=hold)
 
 
 def run(desk, req):
     if req.get('approved') is not True:
         raise ValueError('모델을 순서대로 전환하려면 먼저 승인하세요.')
     question = req.get('question')
-    from assessment import records
-    route = recommend(question, req.get('rules'), records(desk.db.path.parent))
+    from assessment import routing_records
+    route = recommend(question, req.get('rules'), routing_records(desk.db.path.parent, desk.cfg))
     ids = req.get('ids', [])
     if not isinstance(ids,list) or len(ids)>20 or any(type(pk) is not int for pk in ids):
         raise ValueError('선택한 공유 자료를 확인하세요.')

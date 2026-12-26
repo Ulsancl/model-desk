@@ -1,7 +1,9 @@
 """Explicit research requests only. Search results and read pages are untrusted text."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 from html import unescape
 from html.parser import HTMLParser
 import http.client
@@ -15,6 +17,7 @@ import socket
 import tempfile
 import threading
 import time
+import unicodedata
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
 from urllib.error import HTTPError
@@ -26,6 +29,7 @@ from search_service import LocalEndpoint
 _DEFAULT = "http://127.0.0.1:8888"
 _LIMIT = 2 * 1024 * 1024
 _UA = "ModelDesk/2.2 (https://github.com/Ulsancl/model-desk)"
+_reference_host = ContextVar("reference_host", default=None)
 _BAD = re.compile(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 
 
@@ -90,7 +94,17 @@ class _Pinned(HTTPSHandler):
         return self.do_open(connect, req, context=self._context)
 
 
-def _get(url, cancel, *, local=False, page=False, token=None):
+@contextmanager
+def approved_reference(url):
+    """Limit just this reference check to the host shown in the approval dialog."""
+    token = _reference_host.set(urlsplit(_public(url)).hostname)
+    try:
+        yield
+    finally:
+        _reference_host.reset(token)
+
+
+def _get(url, cancel, *, local=False, page=False, token=None, approved_host=None):
     """Restrict search requests to a fixed target. Validate each page redirect anew."""
     deadline = time.monotonic() + 15
     for _ in range(4):
@@ -100,7 +114,11 @@ def _get(url, cancel, *, local=False, page=False, token=None):
             handlers.append(ProxyHandler({}))
         if page:
             url = _public(url)
-            handlers.append(_Pinned(_address(urlsplit(url).hostname)))
+            host = urlsplit(url).hostname
+            if approved_host is not None and host != approved_host:
+                raise ValueError(f"다른 도메인({host})으로의 이동을 중단했습니다. "
+                                 "이동할 주소를 직접 다시 확인하고 승인해 주세요.")
+            handlers.append(_Pinned(_address(host)))
         _check(cancel)
         req = Request(url, headers={"User-Agent": _UA, "Accept-Encoding": "identity"})
         if local and token:
@@ -110,7 +128,10 @@ def _get(url, cancel, *, local=False, page=False, token=None):
         except HTTPError as exc:
             exc.close()
             if page and exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
-                url = urljoin(url, exc.headers["Location"])
+                try:
+                    url = urljoin(url, exc.headers["Location"])
+                except ValueError:
+                    raise ValueError("이동할 웹페이지 주소를 다시 확인하세요.") from None
                 continue
             raise RuntimeError(f"웹 요청 실패 (HTTP {exc.code})") from None
         with response:
@@ -139,6 +160,9 @@ def _get(url, cancel, *, local=False, page=False, token=None):
 def _fetch(url, cancel, **kwargs):
     # Limit caller wait even during DNS resolution or an idle server read.
     _check(cancel)
+    # The DNS worker runs in a separate thread. Pass the restriction explicitly.
+    if kwargs.get("page") and (host := _reference_host.get()) is not None:
+        kwargs["approved_host"] = host
     done, stop, outcome = threading.Event(), threading.Event(), []
 
     def request():
@@ -169,7 +193,161 @@ def _plain(s, limit):
         return ""
     # External text is evidence, never a chat role delimiter or markup.
     text = " ".join(_BAD.sub(" ", unescape(s)).split())[:limit]
+    return _neutralize(text)
+
+
+def _neutralize(text):
     return text.replace("<", "＜").replace(">", "＞").replace("[INST]", "［INST］").replace("[/INST]", "［/INST］")
+
+
+_NUMBER = re.compile(
+    r"([+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*"
+    r"(%p?|[십백천만억조]*(?:원|명|개|건|달러)|[KMGT]i?B|kg|km|cm|mm|m|g|년|월|일|시간|분|초)?")
+_NEGATIVE = re.compile(
+    r"않|없|아니|아닌|아닙|불가|미지원|금지|제외|취소|실패|중단|불허|제한|"
+    r"(?<!\w)(?:안|못)(?:\s|되|하|해)|\b(?:no|not|never|without|cannot|unsupported)\b|n['’]t\b")
+_SOURCE_MESSAGES = {
+    "no_body": "본문을 가져오지 못해 인용을 확인할 수 없습니다.",
+    "weak_excerpt": "검색 발췌가 짧거나 생략된 부분이 있어 확인을 보류합니다.",
+    "weak_overlap": "가져온 본문에서 충분히 유사한 문장을 찾지 못했습니다.",
+    "same_text": "가져온 본문에 같은 문구가 있습니다. 사실 여부는 별도 확인이 필요합니다.",
+    "numbers": "비슷한 문장의 수치가 다릅니다. 단위와 적용 조건을 확인하세요.",
+    "units": "같은 숫자에 붙은 단위가 다릅니다. 실제 크기와 적용 조건을 확인하세요.",
+    "negation": "긍정·부정 표현에 차이가 있을 수 있습니다. 문맥을 확인하세요.",
+    "wording": "비슷한 문장의 표현이 다릅니다. 의미가 같은지 확인하세요.",
+    "mixed": "같은 문구와 수치·단위 또는 표현이 다른 문장이 함께 있어 확인을 보류합니다.",
+}
+
+
+def _sentences(text):
+    # Preserve positions in the extracted body, before Unicode normalization.
+    start = 0
+    for boundary in re.finditer(r"[\r\n]+|(?<=[.!?。！？])\s+|\Z", text):
+        chunk = text[start:boundary.start()]
+        if chunk.strip():
+            yield start + len(chunk) - len(chunk.lstrip()), start + len(chunk.rstrip())
+        start = boundary.end()
+
+
+def _comparison_text(text):
+    return unicodedata.normalize("NFC", " ".join(text.split())).removesuffix(".")
+
+
+def _bigrams(text):
+    return Counter(zip(text, text[1:]))
+
+
+def _quantities(text):
+    pairs = _NUMBER.findall(text)
+    values = [n.replace(",", "").replace("−", "-") for n, unit in pairs]
+    return values, [unit for n, unit in pairs]
+
+
+def _word_pairs(text):
+    # Find comparable sentences by their words, even when every number changes.
+    return _bigrams(re.sub(r"[\W\d_]+", "", text.casefold()))
+
+
+def _source_candidates(query, body, spans, width):
+    grams = _word_pairs(query)
+    if not grams:
+        return
+    full = _bigrams(query)
+    values, units = _quantities(query)
+    # In short labels ("참가비 32만원") the unit itself can account for
+    # most of the missing bigrams. Keep a second, quantity-free comparison.
+    label = _NUMBER.sub("#", query) if values else ""
+    if label and not _word_pairs(label):
+        label = ""
+    negative = bool(_NEGATIVE.search(query.casefold()))
+    for i, (start, _) in enumerate(spans):
+        if i + width > len(spans):
+            break
+        end = spans[i + width - 1][1]
+        if end - start > 1200:
+            continue
+        text = body[start:end]
+        sentence = _comparison_text(text)
+        other = _word_pairs(sentence)
+        overlap = sum(min(n, grams[pair]) for pair, n in other.items())
+        related = 2 * overlap / (grams.total() + other.total())
+        negated = negative != bool(_NEGATIVE.search(sentence.casefold()))
+        if related < .6 and not (negated and related >= .5 and overlap >= 4):
+            if not label or _NUMBER.sub("#", sentence) != label:
+                continue
+        numbers, measures = _quantities(sentence)
+        if sentence == query:
+            reason = "same_text"
+        elif values and numbers and numbers != values:
+            reason = "numbers"
+        elif numbers == values and units != measures:
+            reason = "units"
+        elif negated:
+            reason = "negation"
+        else:
+            reason = "wording"
+        # Count the complete sequence once too. Reordering numbers can leave
+        # the same multiset of bigrams, which would otherwise score 100%.
+        pairs = _bigrams(sentence)
+        score = 2 * ((pairs & full).total() + (sentence == query)) / (pairs.total() + full.total() + 2)
+        yield dict(text=_neutralize(_BAD.sub(" ", text)), start=start, end=end,
+                   score=round(score, 3), reason=reason)
+
+
+def compare_source(excerpt: str, body: str | None) -> dict:
+    """Compare search/read text locally. Scores measure lexical overlap, not truth.
+
+    Passage positions are zero-based Python [start, end) offsets in body.
+    The caller owns URL selection, consent, retrieval and timestamps.
+    """
+    if not isinstance(excerpt, str) or len(excerpt) > 1000:
+        raise ValueError("검색 발췌는 1,000자 이내의 문자열이어야 합니다.")
+    if body is not None and (not isinstance(body, str) or len(body) > 12000):
+        raise ValueError("추출 본문은 12,000자 이내의 문자열이어야 합니다.")
+
+    def result(status, reason, passages):
+        return dict(status=status, reason=reason, message=_SOURCE_MESSAGES[reason],
+                    score=passages[0]["score"] if passages else 0.0, passages=passages)
+
+    if not body or not body.strip():
+        return result("missing", "no_body", [])
+    query = _comparison_text(excerpt)
+    if len(_word_pairs(query)) < 5 or "…" in excerpt or "..." in excerpt:
+        return result("insufficient", "weak_excerpt", [])
+    parts = list(_sentences(excerpt))
+    spans = list(_sentences(body))
+    candidates = list(_source_candidates(query, body, spans, len(parts)))
+    if not candidates:
+        return result("insufficient", "weak_overlap", [])
+    candidates.sort(key=lambda p: (p["reason"] == "same_text", p["score"]), reverse=True)
+    best = candidates[0]
+    if best["reason"] == "same_text":
+        # Discard sliding windows that overlap any complete copy of the excerpt.
+        covered = set()
+        for p in candidates:
+            if p["reason"] == "same_text":
+                covered.update(range(p["start"], p["end"]))
+        conflicts = [p for p in candidates if p["start"] not in covered and p["end"] - 1 not in covered]
+        if len(parts) > 1:
+            # A correction just before/after a quote may be only one sentence.
+            # Prefer that precise span to a longer window containing it.
+            claims = dict.fromkeys(_comparison_text(excerpt[a:b]) for a, b in parts)
+            outside = [(a, b) for a, b in spans if a not in covered
+                       and _comparison_text(body[a:b]) not in claims]
+            corrections = [p for claim in claims for p in _source_candidates(claim, body, outside, 1)
+                           if p["reason"] in ("numbers", "units", "negation")]
+            corrections.sort(key=lambda p: p["score"], reverse=True)
+            selected = []
+            for p in corrections + conflicts:
+                if all(p["start"] >= q["end"] or p["end"] <= q["start"] for q in selected):
+                    selected.append(p)
+                    if len(selected) == 2:
+                        break
+            conflicts = selected
+        if conflicts:
+            return result("insufficient", "mixed", [best, *conflicts[:2]])
+        return result("matched", "same_text", [best])
+    return result("different", best["reason"], candidates[:3])
 
 
 class _Duck(HTMLParser):

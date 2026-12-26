@@ -275,7 +275,7 @@ class AutoTools:
         if options.get("qmd") is True:
             query = _plain(question, 500)
             if query:
-                local("qmd_search", "QMD 로컬 색인", {"query": query})
+                local("qmd_search", "QMD 로컬 색인", {"query": query, "project": project})
         if mode in {"code", "agent"} and project and options.get("serena") is True:
             if symbol := _symbol(question):
                 self.projects.info(project)

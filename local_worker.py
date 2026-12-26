@@ -62,6 +62,11 @@ def transcribe(path, model):
 def document(path):
     from docling.document_converter import DocumentConverter
     result = DocumentConverter().convert(Path(path), max_num_pages=250, max_file_size=100*1024**2)
+    if Path(path).suffix.lower() == '.pdf' and getattr(result.document, 'tables', None):
+        # The worker runs with -I. Never add the input directory or cwd to sys.path.
+        import runpy
+        module = Path(__file__).resolve().with_name('document_tables.py')
+        return runpy.run_path(str(module))['export_markdown'](result.document)
     return result.document.export_to_markdown()
 
 

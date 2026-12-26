@@ -125,11 +125,27 @@ def _consume(response, on_event, cancel):
     visible = _Visible()
     parts = []
     reasoning = False
+    echoed = None
     finish = None
     for packet in _packets(response):
         check_cancel(cancel)
         if not isinstance(packet, dict) or packet.get("error"):
             raise RuntimeError("로컬 엔진에서 응답을 생성하지 못했습니다.")
+        # Per-response registration is only accepted from an explicit matching echo.
+        # Keep only numeric fields and never propagate engine-local paths to the UI.
+        if "lora" in packet:
+            actual = packet["lora"]
+            if not isinstance(actual, list) or len(actual)>512:
+                raise RuntimeError("어댑터 응답 형식을 확인하세요.")
+            safe=[]
+            for item in actual:
+                if (not isinstance(item, dict) or type(item.get("id")) is not int
+                        or type(item.get("scale")) not in (int,float) or not -1e10 < item["scale"] < 1e10):
+                    raise RuntimeError("어댑터 ID와 배율을 확인하세요.")
+                safe.append({"id":item["id"],"scale":item["scale"]})
+            if echoed is not None and echoed!=safe:
+                raise RuntimeError("응답 도중 어댑터 적용값이 바뀌었습니다.")
+            echoed=safe
         if any(key in packet for key in ("usage", "timings", "prompt_progress")):
             changed = {k: v for k, v in metrics(packet).items()
                        if v is not None and counters[k] != v}
@@ -171,6 +187,8 @@ def _consume(response, on_event, cancel):
     text = "".join(parts).strip()
     if not text:
         raise RuntimeError("답변이 비어 있습니다. 출력 한도를 늘리거나 추론 강도를 낮춰 보세요.")
+    if echoed is not None:
+        counters['lora'] = echoed
     if finish:
         return dict(text=text, finish=finish, **counters)
     return dict(text=text, **counters)
