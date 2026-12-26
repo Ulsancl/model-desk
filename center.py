@@ -551,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():
             return self.reply({},403)
         assets = {'/pretendard.woff2':'font/woff2', '/':'text/html', '/desk.css':'text/css', '/desk.js':'text/javascript',
+                  '/performance.js':'text/javascript','/performance.css':'text/css',
                   '/studio.js':'text/javascript', '/icons.js':'text/javascript', '/mark.svg':'image/svg+xml',
                   '/qwen.svg':'image/svg+xml','/mistral.svg':'image/svg+xml','/glimmer.svg':'image/svg+xml'}
         if self.path not in assets:

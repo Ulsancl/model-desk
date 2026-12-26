@@ -7,11 +7,17 @@ const ib = (act,ic,label,id='',cls='') => btn(act,icon(ic,18),'icon-btn '+cls,id
 const fmt = n => n==null?'—':Number(n).toLocaleString('ko-KR',{maximumFractionDigits:1});
 const date = ms => new Date(ms).toLocaleString('ko-KR',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 const models = {
- qwen:{title:'Qwen4',spec:'35B · A3B',engine:'Q8_0',helper:'DFlash2',dir:'AtomicChat-Qwen4',repo:'qwen4-local-setup'},
- mistral:{title:'Mistral 5 Nano',spec:'95B · A7B',engine:'APEX-I',helper:'MTP',dir:'Mistral-5-Nano-Fast',repo:'mistral-5-nano-setup'},
- glimmer:{title:'Glimmer 1.5',spec:'30B',engine:'Q4_U',helper:'DFlash2',dir:'Glimmer-1.5-Turbo',repo:'glimmer-1.5-setup'}
+ qwen:{title:deskPerformance.names.qwen,spec:'35B · A3B',engine:'Q8_0',helper:'DFlash2',dir:'AtomicChat-Qwen4',repo:'qwen4-local-setup'},
+ mistral:{title:deskPerformance.names.mistral,spec:'95B · A7B',engine:'APEX-I',helper:'MTP',dir:'Mistral-5-Nano-Fast',repo:'mistral-5-nano-setup'},
+ glimmer:{title:deskPerformance.names.glimmer,spec:'30B',engine:'Q4_U',helper:'DFlash2',dir:'Glimmer-1.5-Turbo',repo:'glimmer-1.5-setup'}
 };
 const modelIds=Object.keys(models);
+const performanceView=deskPerformance.create({openAnswer:record=>{
+ if(busy?.op==='chat')return toast('응답이 완료된 후 대화를 변경할 수 있습니다.',true);
+ if((draft||picture||loadingImage||ids.length||files.length||editing||query||compact)&&
+    !confirm('작성 중인 내용과 첨부 선택이 사라집니다. 해당 답변을 열까요?'))return;
+ openThread(record.thread,record.id).catch(warn);
+}});
 shapes.picture='<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.7"/><path d="m4 18 5-5 3 3 5-6 4 4"/>';
 shapes.speaker='<path d="M11 4 6 9H3v6h3l5 5zM15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/>';
 const tools={
@@ -86,7 +92,8 @@ function cards(){
  return `<article class="model ${k}"><img class="art" src="/${k}.svg" draggable="false" alt="">
  <span class="status ${live?'on':start?'starting':''}" title="${esc(s.detail)}"><i></i>${label}</span>
  <h3>${x.title}</h3><p>${x.spec} · ${x.engine}</p>
- <div class="model-bottom">${control}${s.owned?ib('stop','square','모델 종료',k,'stop'):ib('detail','more-horizontal','모델 정보 및 설정',k)}</div></article>`;
+ <div class="model-bottom">${control}${s.owned?ib('stop','square','모델 종료',k,'stop'):ib('detail','more-horizontal','모델 정보 및 설정',k)}</div>
+ ${deskPerformance.preview(S.logs,k)}</article>`;
  }).join('');
 }
 function chipList(){
@@ -129,7 +136,7 @@ function conversations(){
  ${btn('threads',icon('history',17)+'대화 목록','link')}
  <strong>${esc(S.threads.find(t=>t.id===thread)?.title||'새 대화')}</strong>
  ${thread?ib('delete-thread','trash-2','대화 삭제',thread):''}</div>
- <div class="messages">${visibleTurns().map((t,i)=>`<div class="ask">${ib('branch','pen-line','질문을 수정해 새 대화로 이어가기',i)}<div>${pastSources(t)}<div class="bubble">${esc(t.question)}</div></div></div>
+ <div class="messages">${visibleTurns().map((t,i)=>`<div class="ask" data-turn="${esc(t.id)}" tabindex="-1">${ib('branch','pen-line','질문을 수정해 새 대화로 이어가기',i)}<div>${pastSources(t)}<div class="bubble">${esc(t.question)}</div></div></div>
  <div class="answer"><div class="line-head ${t.model}"><i></i><b>${models[t.model].title}</b>${ib('copy-answer','copy','답변 복사',i)}${ib('save-answer','file-plus-2','자료함에 저장',i)}${ib('listen','speaker','Piper로 읽기',i)}</div><div class="text">${answerText(t.answer)}</div>
  ${turnDetails(t)}</div>`).join('')||
  (pending?'':'<div class="empty">'+icon('message-square',30)+'<h3>새 대화</h3><p>대화 중에도 모델을 변경할 수 있습니다.</p></div>')}
@@ -149,16 +156,8 @@ function library(){
  <div id="list" class="box">${libraryRows(fetched||S.materials)}</div>
  ${ids.length?btn('chat-with',icon('paperclip',15)+ids.length+'개 첨부하고 대화하기','primary sticky'):''}`;
 }
-const accepted=r=>r.draft_tokens>0&&r.accepted_tokens!=null?fmt(100*r.accepted_tokens/r.draft_tokens)+'%':'—';
 function stats(){
- return `<div class="models">${modelIds.map(k=>{
- const r=S.stats.find(s=>s.model===k)||{};
- return `<article class="box stat"><div class="line-head ${k}"><i></i>${models[k].title}</div><strong>${fmt(r.rate)} <small>토큰/초</small></strong><p>${r.n||0}건 · 평균 응답 ${fmt(r.seconds)}초</p></article>`}).join('')}</div>
- <p class="helper">제어센터에서 완료한 대화의 출력 토큰을 입력 처리와 추론이 포함된 전체 응답 시간으로 나눈 값입니다. 아래 생성 속도는 엔진이 보고한 초당 토큰 수입니다. 제공하지 않은 지표는 —로 표시합니다.</p>
- ${titleRow('최근 요청',btn('export',icon('download',16)+'CSV 저장','link'))}
- <div class="box scroll"><table><thead><tr><th>일시</th><th>모델</th><th>입력 토큰</th><th>출력 토큰</th><th>첫 응답</th><th>전체 시간</th><th>생성 속도</th><th>캐시 재사용</th><th>캐시 토큰</th><th>초안 채택률</th></tr></thead>
- <tbody>${S.logs.map(r=>`<tr><td>${date(r.created)}</td><td>${btn('thread',models[r.model].title,'link',r.thread)}</td><td>${fmt(r.prompt)}</td><td>${fmt(r.completion)}</td><td>${r.first_visible==null?"—":r.first_visible.toFixed(2)+"초"}</td><td>${fmt(r.seconds)}초</td><td>${fmt(r.decode_rate)}</td><td>${percent(r.cached_tokens,r.prompt)}</td><td>${fmt(r.cached_tokens)}</td><td>${accepted(r)}</td></tr>`).join('')}</tbody></table>
- ${S.logs.length?'':'<div class="empty">첫 대화가 끝나면 여기에 기록됩니다.</div>'}</div>`;
+ return '<div id="performance"></div>';
 }
 function pathInput(key,val='',placeholder='',file=false){
  return `<div class="path"><input id="${key}" value="${esc(val)}" placeholder="${esc(placeholder||'로컬 절대 경로')}">${S.windows?ib(file?'file-path':'folder-path','folder-open','찾아보기',key,'bordered'):''}</div>`;
@@ -179,6 +178,7 @@ function draw(){
  hideSuggestions();chrome();
  const content={home,chat:conversations,library,stats,settings,tools:()=>`<div class="tools-intro">${titleRow('공통 도구',btn('integrations',icon('settings',15)+'연동 설정','link'))}<p>도구 결과를 자료함에 저장하거나 다음 질문에 첨부할 수 있습니다.</p></div>`+toolGrid(true)};
  $('#content').innerHTML='<div id="job"></div>'+content[page]();
+ if(page==='stats')performanceView.mount($('#performance'),S);
  paintJob();paintStream();
  const sc=$('.messages');if(sc)sc.scrollTop=sc.scrollHeight;
 }
@@ -274,7 +274,7 @@ function setAttachment(id,select){
  if($('#chips'))$('#chips').innerHTML=chipList();
  if(select&&$('#choose-list'))$('#choose-list').innerHTML=libraryRows(S.materials,true);
 }
-async function openThread(t){
+async function openThread(t,turnId){
  const data=await api('history',{thread:t});resetExtras();useHistory(data);thread=t;
  if(turns.length){
   const last=turns.at(-1);model=last.model;
@@ -284,6 +284,12 @@ async function openThread(t){
  }
  ids=[...new Set((turns.at(-1)?.sources||[]).map(s=>s.id).filter(pk=>S.materials.some(m=>m.id===pk)))];
  draft='';go('chat');
+ if(turnId){
+  const target=$('.ask[data-turn="'+Number(turnId)+'"]');
+  if(!target)return toast('해당 요청을 찾지 못해 최근 대화를 열었습니다.');
+  target.focus({preventScroll:true});
+  target.scrollIntoView({block:'start'});
+ }
 }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function run(op,req,existing){
@@ -373,6 +379,7 @@ async function handle(a,k){
  switch(a){
  case 'toggle-menu':document.body.classList.toggle('show-menu');break;
  case 'nav':go(k);break;
+ case 'performance':performanceView.showRecent(k);go('stats');break;
  case 'new':resetExtras();query='';serena=qmd=false;thread=0;turns=[];draft='';ids=[];go('chat');$('#question').focus();break;
  case 'threads':modal('대화 목록',S.threads.map(t=>btn('thread',icon('message-square')+'<span>'+esc(t.title)+'</span>','recent',t.id)).join('')||'아직 대화가 없습니다.');break;
  case 'thread':await openThread(Number(k));break;
@@ -445,7 +452,6 @@ async function handle(a,k){
   await api('config',config);closeModal();await sync();draw();
   toast(a==='save-path'&&!S.models[k].installed?S.models[k].detail:'설정을 저장했습니다.');break;
  }
- case 'export':saveAs('model-desk.csv','\ufeff시간,모델,입력 토큰,출력 토큰,초,생성 토큰/초,캐시 토큰,초안 토큰,채택 토큰,첫 응답 초\n'+S.logs.map(x=>[new Date(x.created).toISOString(),x.model,x.prompt,x.completion,x.seconds,x.decode_rate,x.cached_tokens,x.draft_tokens,x.accepted_tokens,x.first_visible].join(',')).join('\n'));break;
  case 'profile':{
   const p=S.profiles[model];
   modal('생성 설정 · '+models[model].title,`<div class="intro">온도 ${p.temperature} · top_p ${p.top_p} · top_k ${p.top_k} · min_p ${p.min_p}</div>`+
@@ -540,7 +546,7 @@ const timer=setInterval(async()=>{
    }else{
     chrome();
     if(page==='home')$('.models').innerHTML=cards();
-    if(page==='stats')draw();
+    if(page==='stats')performanceView.mount($('#performance'),S);
    }
   }
   const changed=JSON.stringify(S.models)!==JSON.stringify(status.models);
