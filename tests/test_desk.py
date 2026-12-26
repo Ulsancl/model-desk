@@ -44,6 +44,7 @@ class DeskTests(unittest.TestCase):
         self.glimmer.chat.side_effect = lambda *a, **kw: self.reply("glimmer", *a, **kw)
         self.glimmer.bench_config.return_value = {"port": 19023, "api_key": "private-bench-key"}
         self.tools.status.return_value = {}
+        self.tools.index_status.return_value = {"folder": "", "stale": False, "reason": ""}
         self.tools.run.return_value = "결과"
         with patch.object(center, "defaults", return_value=folders), \
              patch.object(center, "Hosts", return_value=self.hosts), \

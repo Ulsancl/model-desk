@@ -25,7 +25,7 @@
 
 평가 재개를 사용하면 질문, 정답, 응답, 근거가 사용자 데이터 폴더의 evaluations에 평문으로 남는다. 대기열 목록 제거와 파일 삭제는 별개다. 미완료 평가를 이어가려면 문항, 순서, 모델과 설정이 같아야 한다. 평가용 에이전트 경로는 문서 분석을 검사한다. 실제 프로젝트 쓰기와 평가 점수는 분리한다.
 
-검증은 Python 3.10 이상에서 `python -B -m unittest discover -s tests`로 실행한다. 브라우저용 Playwright·Chromium이 있으면 `python -B tests/check_candidate.py`, `python -B tests/check_job_races.py`를 추가로 실행한다. 설치 전 대화·자료를 백업하며 파일 수정·프로젝트 실행 승인을 확인한다.
+전체 시험을 실행하려면 이 저장소와 같은 상위 폴더에 [mistral-5-nano-setup](https://github.com/Ulsancl/mistral-5-nano-setup) 소스를 준비한다. M5 취소 후 슬롯 복귀 시험은 이 소스의 로컬 프록시와 모의 엔진을 사용한다. 가중치는 필요하지 않다. Python 3.12에서 `python -B -m unittest discover -s tests`로 실행한다. 브라우저용 Playwright·Chromium이 있으면 `python -B tests/check_candidate.py`, `python -B tests/check_job_races.py`를 추가로 실행한다. 설치 전 대화·자료를 백업하며 파일 수정·프로젝트 실행 승인을 확인한다.
 
 ---
 

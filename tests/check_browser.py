@@ -42,6 +42,8 @@ def test_ui(page, url):
     for tool in ['qmd_search','qmd_index','kordoc','repomix','serena','bge','evaluate','bench']:
         click('tool',tool)
         page.wait_for_selector('dialog[open]')
+        if tool in ('qmd_search', 'qmd_index'):
+            page.locator('#index-scope').filter(has_text='연결한 색인 없음').wait_for()
         if tool=='repomix':
             page.fill('#tool-path','C:/example')
             click('run-tool',tool)
