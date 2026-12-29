@@ -114,6 +114,12 @@ def _probe(model: str, cancel=None) -> dict:
         data = _request(model, "/lab/status", **options)
         if (isinstance(data, dict) and data.get("service") == "nano-workbench-1"
                 and data.get("model") == _ALIAS[model]):
+            # Older M5 centers only publish 'context'. Normalize the validated
+            # service response here so status and generation use the same limit.
+            limit = data.get("context")
+            if (type(limit) is int and limit > 0 and
+                    (type(data.get("context_length")) is not int or data["context_length"] <= 0)):
+                return dict(data, context_length=limit)
             return data
     else:
         try:

@@ -97,7 +97,7 @@ class Stats:
                     avg=_show(avg), min=_show(self.low), max=_show(self.high), lines=self.lines)
 
 
-def _parse(fields, question):
+def _parse(fields, question, alternatives):
     """Match the complete instruction. Never drop an unmatched qualifier."""
     q = question.strip().strip(" .?!")
     if q in ("", "설명해 줘", "요약", "표 요약", "전체 통계", "통계"):
@@ -174,24 +174,33 @@ def _parse(fields, question):
     filters = []
     if prefix not in ("", "전체", "모든", "전체 주문의"):
         ending = r"(?:행의|주문의|행만|센서의|행|주문|것만)"
-        pieces = re.split(r"\s*(?:이고 |이며 |이고, |이며, |그리고 |,|&&|그리고\s+|및 |(?:\s+AND\s+))\s*", prefix)
-        for index, piece in enumerate(pieces):
-            piece = piece.strip()
+        pieces = re.split(r"\s*(이고,?\s+|이며,?\s+|그리고\s+|,|&&|및\s+|\s+AND\s+)\s*", prefix)
+        for index in range(0, len(pieces), 2):
+            piece = pieces[index].strip()
+            connector = pieces[index + 1].strip() if index + 1 < len(pieces) else ""
             # 등호 뒤의 '일반인', '은행' 등은 조사나 문장 끝 표현을 떼지 않는다.
             literal = re.fullmatch(rf"""({fields_re})(?: 문자열)?\s*[:=]\s*(['"]?)({word})\2"""
                                    rf"(?:인|한|과 정확히 같은|만)?(?:\s+{ending})?", piece)
             if literal:
                 filters.append([literal[1], "=", literal[3]])
                 continue
-            if index == len(pieces) - 1:
+            if not connector:
                 piece = re.sub(ending + "$", "", piece).strip()
-            match = re.fullmatch(rf"({fields_re})(?: 문자열)?\s*(?:이|가|은|는|을|를)\s*['\"]?({word}?)['\"]?(?:인|한|과 정확히 같은|만)?", piece)
+            # '일반인이고' already has a copula. Removing another '인' changes
+            # the actual category. Quoted values are always literal.
+            tail = "" if connector in ("이고", "이며", "이고,", "이며,") else r"(인|한|과 정확히 같은|만)?"
+            match = re.fullmatch(rf"""({fields_re})(?: 문자열)?\s*(?:이|가|은|는|을|를)\s*(['"]?)({word}?)\2{tail}""", piece)
             reverse = re.fullmatch(rf"['\"]?({word})['\"]?\s+({fields_re})(?:인|만|의)?", piece)
             compare = re.fullmatch(rf"({fields_re})(?:이|가)?\s*([+-]?\d+(?:\.\d+)?)\s*(이상|이하|초과|미만)", piece)
             if compare:
                 filters.append([compare[1], {"이상": ">=", "이하": "<=", "초과": ">", "미만": "<"}[compare[3]], compare[2]])
             elif match:
-                filters.append([match[1], "=", match[2]])
+                condition = [match[1], "=", match[3]]
+                if connector and tail and not match[2] and match[4] in ("인", "한", "만"):
+                    # A comma or AND does not tell us whether the ending
+                    # belongs to the label. Check both spellings in the CSV.
+                    alternatives.append((fields.index(match[1]), condition, match[3] + match[4]))
+                filters.append(condition)
             elif reverse:
                 filters.append([reverse[2], "=", reverse[1]])
             else:
@@ -454,7 +463,24 @@ def query(text, question="", *, delimiter=",", plan=None, cancel=None, reference
                 raise ValueError(MESSAGE)
             fields, rows = _join(fields, rows, reference, join_key, cancel, delimiter)
         if plan is None:
-            plan = _parse(fields, question)
+            alternatives = []
+            plan = _parse(fields, question, alternatives)
+            if alternatives:
+                # One bounded pass, retaining at most two values per filter.
+                if len(plan["filters"]) > 16:
+                    raise ValueError(MESSAGE)
+                seen = [set() for _ in alternatives]
+                for _, row in rows:
+                    for matches, (column, condition, full) in zip(seen, alternatives):
+                        cell = row[column].strip()
+                        if cell in (condition[2], full):
+                            matches.add(cell)
+                            if len(matches) > 1:
+                                raise ValueError("조건이 모호합니다. 등호 또는 따옴표로 값을 지정해 주세요.")
+                for matches, (_, condition, full) in zip(seen, alternatives):
+                    if full in matches:
+                        condition[2] = full
+                fields, rows = _table(text, delimiter, cancel)
         with localcontext() as ctx:
             ctx.prec = 320
             return _run(fields, rows, plan)
